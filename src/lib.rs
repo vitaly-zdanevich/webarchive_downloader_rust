@@ -4,6 +4,7 @@ mod css_refs;
 pub mod download_refs;
 pub mod downloader;
 mod html_attrs;
+mod integrity;
 mod javascript;
 pub mod link_validation;
 pub mod noise;

@@ -171,6 +171,7 @@ async fn cdx_retries_server_errors_before_starting_ssh() {
 #[tokio::test]
 async fn snapshot_retries_server_errors_before_starting_ssh() {
 	for (name, mime) in [("page.html", "text/html"), ("game.zip", "application/zip")] {
+		let body = if mime == "application/zip" { include_str!("fixtures/empty.zip") } else { "example archived content" };
 		let server = MockServer::start().await;
 		let output = tempfile::tempdir().unwrap();
 		let ssh = fake_ssh();
@@ -185,7 +186,7 @@ async fn snapshot_retries_server_errors_before_starting_ssh() {
 			&server,
 			&format!("/web/20260911000000id_/http://example.com/{name}"),
 			vec![503, 504],
-			"example archived content".to_owned(),
+			body.to_owned(),
 		)
 		.await;
 		let result = run_cli(
@@ -204,7 +205,7 @@ async fn snapshot_retries_server_errors_before_starting_ssh() {
 				server.uri()
 			)
 		} else {
-			"example archived content".to_owned()
+			body.to_owned()
 		};
 		assert_eq!(
 			std::fs::read_to_string(output.path().join(name)).unwrap(),

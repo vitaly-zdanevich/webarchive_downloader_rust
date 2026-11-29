@@ -215,6 +215,8 @@ async fn run(started_at: Instant) -> Result<ExitCode> {
 
         let exit_code = if cancellation.is_cancelled() {
             ExitCode::from(130)
+        } else if report.integrity_failures > 0 {
+            ExitCode::FAILURE
         } else if cli.strict_validate_links
             && (report.missing_local_links > 0 || report.missing_image_sources > 0 || report.unusable_html_files > 0)
         {
@@ -255,6 +257,8 @@ async fn run(started_at: Instant) -> Result<ExitCode> {
 
     let exit_code = if cancellation.is_cancelled() || report.cancelled > 0 {
         ExitCode::from(130)
+    } else if report.integrity_failures > 0 {
+        ExitCode::FAILURE
     } else if cli.strict_validate_links
         && (report.missing_local_links > 0 || report.missing_image_sources > 0 || report.unusable_html_files > 0)
     {
@@ -359,6 +363,7 @@ fn spawn_ctrl_c_handler(cancellation: CancellationFlag) {
 
 fn print_repair_report(report: &webarchive_downloader_rust::downloader::RepairReport) {
     println!("repair done:");
+    println!("  downloads failing integrity checks: {}", report.integrity_failures);
     println!(
         "  recovered static assets: {}",
         report.recovered_static_assets
@@ -394,6 +399,7 @@ fn print_stopped_report(report: &webarchive_downloader_rust::downloader::Downloa
 
 fn print_download_report(report: &webarchive_downloader_rust::downloader::DownloadReport) {
     println!("done:");
+    println!("  downloads failing integrity checks: {}", report.integrity_failures);
     println!("  discovered: {}", report.discovered);
     println!("  downloaded: {}", report.downloaded);
     println!("  skipped: {}", report.skipped);

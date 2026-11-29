@@ -382,7 +382,7 @@ async fn linked_download_with_unknown_length_respects_only_explicit_cap() {
 		"20260910000000",
 		"http://downloads.example.com/game.zip",
 		200,
-		"mock archive payload",
+		include_str!("fixtures/empty.zip"),
 	)
 	.await;
 
@@ -408,7 +408,7 @@ async fn linked_download_with_unknown_length_respects_only_explicit_cap() {
 		let destination = output.path().join("_hosts/downloads.example.com/game.zip");
 		assert_eq!(destination.exists(), expected_downloads == 1);
 		if expected_downloads == 1 {
-			assert_eq!(std::fs::read(destination).unwrap(), b"mock archive payload");
+			assert_eq!(std::fs::read(destination).unwrap(), include_bytes!("fixtures/empty.zip"));
 		}
 	}
 }
@@ -426,7 +426,7 @@ async fn missing_selected_replays_fall_back_for_pages_and_binaries() {
 			"text/html",
 			"<html><body>Archived content</body></html>",
 		),
-		("game.zip", "application/zip", "mock archive payload"),
+		("game.zip", "application/zip", include_str!("fixtures/empty.zip")),
 	] {
 		let original = format!("http://example.com/{name}");
 		mock_cdx(
@@ -465,7 +465,7 @@ async fn missing_selected_replays_fall_back_for_pages_and_binaries() {
 	);
 	assert_eq!(
 		std::fs::read(output.path().join("game.zip")).unwrap(),
-		b"mock archive payload"
+		include_bytes!("fixtures/empty.zip")
 	);
 }
 

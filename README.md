@@ -39,6 +39,7 @@ This is an early but working Rust CLI. It:
 - falls back to older captures when the latest HTML capture is only a soft redirect
 - skips duplicate session-only URLs and hosting placeholder captures by default
 - streams binary files to disk
+- verifies newly fetched replay bytes against Wayback's indexed SHA-1 when available and retries other captures on a mismatch
 - recursively discovers linked pages and resources on related hosts, including pages omitted from the initial CDX result and linked URLs that were only archived as HTTP 3xx redirects to related-host 200 captures
 - rewrites common HTML and CSS links to local relative paths
 - inserts a non-visible HTML comment at the top of rewritten HTML pages with the Wayback Machine snapshot URL (disable with `--no-wayback-comment`)
@@ -93,6 +94,32 @@ place. If Wayback's CDX index
 points at a snapshot that now returns a permanent missing status such as 404,
 the downloader tries other indexed captures before reporting the file as
 unavailable.
+
+### Verification during a download
+
+Each fresh transfer checks the SHA-1 recorded for that capture in the CDX index,
+when present. The check covers binary files and the original bytes of pages,
+stylesheets, and scripts before rewriting. Large files are hashed as they stream
+to disk. When the archived HTTP headers give a comparable original body length,
+the downloader also checks the byte count. The CDX length describes the archive
+record and can differ from the download size. [Internet Archive CDX writer](https://github.com/internetarchive/CDX-Writer/blob/master/cdx_writer.py)
+
+For an `.exe`, the downloader checks the DOS header and declared image length.
+For PE32 and PE32+ it also checks the Windows headers and section bounds.
+For a `.zip`, it checks the directory and member bounds, then reads unencrypted
+stored and deflated members to verify their CRCs. Encrypted entries and other
+compression methods receive the structural checks the ZIP reader supports.
+These checks run on the temporary file without launching a program or extracting
+files. They also apply when the archive has no usable digest. For other formats
+with no digest, successful transfer alone provides no independent content check.
+
+A mismatch, malformed file, or partial HTTP replay triggers another indexed
+capture within `--from` and `--to`, following `--strategy`. Another date can
+work even if it has the same indexed digest. If all eligible captures fail
+verification, the CLI reports the failure, exits with status 1, and leaves the
+rejected bytes out of the published site. A digest mismatch can arise from
+damaged bytes or from Wayback serving a different encoding of the indexed
+content. Verification runs automatically during a fresh download.
 
 The completion footer includes the calculated weekday:
 
@@ -180,9 +207,8 @@ Keep `.wayback-state/` with the archive: local query hashes cannot reconstruct
 their original URLs. It is recovery metadata, not a backup of file contents or
 a complete capture inventory.
 Original references are retained even when linked downloads are disabled.
-Binary transfers are still validated by the
-download stream; the journal records their terminal failures, not successful
-binary fallback provenance.
+Successful streamed downloads also record the original URL, timestamp, and CDX
+digest of the capture that supplied the published file, including a fallback.
 
 Resume uses local references and the journal without replaying healthy files.
 An interrupted final journal entry is ignored with a warning; earlier
@@ -251,7 +277,7 @@ Useful options:
 --max-extra-download-size-mib N
 --timeout-seconds N
 --ssh USER@HOST  (repeatable)
---user-agent "webarchive-downloader-rust/0.4.6 your-email@example.com"
+--user-agent "webarchive-downloader-rust/0.5.0 your-email@example.com"
 ```
 
 ## GitHub Pages
@@ -359,7 +385,8 @@ Building from source requires Rust 1.97 or newer for the parser dependency.
 Fallback downloads track the exact indexed original URL and timestamp separately
 from normalized local paths. A failed replay must not prevent trying another
 indexed host, port spelling, or session-query variant that maps to the same local
-file. Exact CDX lookup results are cached only for the request actually made.
+file. An uncapped exact CDX result that includes redirects can also supply the
+successful captures for the same URL and date range during verification.
 
 These fixes apply to newly rewritten downloads. Existing files are skipped by
 default, and `--recover-existing` does not repair encoding or script corruption

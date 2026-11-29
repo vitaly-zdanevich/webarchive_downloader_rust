@@ -35,6 +35,7 @@ use crate::link_validation::{
     repair_local_navigation_html, resolve_local_reference, validate_local_links,
 };
 use crate::recovery::{AliasEvent, CaptureEvent, RecoveryState, record_alias_event};
+use crate::integrity::{InvalidPayload, PayloadDigest, replay_length, require_comparable_digest, verify_file_structure, verify_length};
 use crate::noise::{is_archive_noise_record, is_external_tracker_or_ad_host};
 use crate::pathmap::{
     SiteMapper, is_css_mimetype, is_html_mimetype, is_javascript_mimetype, normalize_lookup_url,
@@ -72,6 +73,8 @@ pub struct DownloadReport {
     pub skipped: usize,
     pub cancelled: usize,
     pub failed: usize,
+    /// Transfers that exhausted their candidate captures after a payload failed verification.
+    pub integrity_failures: usize,
     pub unavailable_snapshots: usize,
     /// Captures saved during this run that still matched the unusable-HTML detector.
     pub retained_unusable_captures: usize,
@@ -108,6 +111,8 @@ pub struct RepairOptions {
 #[derive(Clone, Debug, Default)]
 pub struct RepairReport {
     pub aliases_created: usize,
+    /// Newly fetched assets whose replays failed verification.
+    pub integrity_failures: usize,
     pub recovered_static_assets: usize,
     pub static_asset_aliases_created: usize,
     pub unavailable_static_assets: usize,
@@ -220,6 +225,16 @@ async fn recovery_records(client: &WaybackClient, query: &CdxQuery, fallback: &F
 	let key = format!("{}#{:?}", query.search_url()?, query.strategy);
 	if let Some(records) = fallback.recovery.lookup(&key) {
 		return Ok(records);
+	}
+	// Linked discovery already fetched every date, including redirects. A full response
+	// also answers the narrower 200-only lookup needed when that asset fails verification.
+	if !query.include_redirects && query.limit.is_none() {
+		let mut broader = query.clone();
+		broader.include_redirects = true;
+		let key = format!("{}#{:?}", broader.search_url()?, broader.strategy);
+		if let Some(records) = fallback.recovery.lookup(&key) {
+			return Ok(records.into_iter().filter(|record| record.status_code == 200).collect());
+		}
 	}
 	let records = fetch_all_records_with_policy(client, query, CdxRetryPolicy::recovery()).await?;
 	fallback.recovery.remember_lookup(key, records.clone());
@@ -373,6 +388,7 @@ pub async fn download_site(
             }
             Err(error) => {
                 report.failed += 1;
+                report.integrity_failures += usize::from(error.is::<InvalidPayload>());
                 eprintln!("download failed: {error:#}");
             }
         }
@@ -509,6 +525,7 @@ pub async fn download_site(
 						}
 						Err(error) => {
 							report.failed += 1;
+							report.integrity_failures += usize::from(error.is::<InvalidPayload>());
 							eprintln!("download failed: {error:#}");
 						}
 					}
@@ -618,6 +635,7 @@ pub async fn download_site(
             }
             report.recovered_static_assets = recovery_report.recovered;
             report.unavailable_static_assets = recovery_report.unavailable;
+            report.integrity_failures += recovery_report.integrity_failures;
         }
 
         let alternate_page_aliases = if !options.cancellation.is_cancelled() {
@@ -827,6 +845,7 @@ pub async fn repair_output_dir(
         }
         report.recovered_static_assets = recovery_report.recovered;
         report.unavailable_static_assets = recovery_report.unavailable;
+        report.integrity_failures += recovery_report.integrity_failures;
 
         if !options.cancellation.is_cancelled() {
             let alternate_page_aliases = create_missing_static_asset_aliases_from_alternate_pages(
@@ -1427,45 +1446,26 @@ async fn download_one_inner(
 				references: extra_download_refs, error: None,
 			})?;
         }
-    } else if let Some(max_bytes) = job.max_bytes {
-        match download_record_to_file_limited(
-            client,
-            archive_root,
-            &job.record,
-            &destination,
-            max_bytes,
-            job.reject_html_response,
-            Some(fallback_options),
-            &options.cancellation,
-        )
-        .await?
+    } else {
+        let target = StreamTarget {
+            root: &options.output_dir,
+            local_path: &job.local_path,
+            max_bytes: job.max_bytes.unwrap_or(u64::MAX),
+            reject_html: job.reject_html_response,
+        };
+        match download_streamed_capture(client, archive_root, &job.record, target, fallback_options,
+            &options.cancellation).await?
         {
             LimitedDownloadOutcome::Downloaded => {}
             LimitedDownloadOutcome::SizeLimitExceeded => {
-                eprintln!(
-                    "linked file exceeds configured size limit: {}",
-                    job.record.original
-                );
+                eprintln!("linked file exceeds configured size limit: {}", job.record.original);
                 return Ok(DownloadStatus::SizeLimitExceeded);
             }
             LimitedDownloadOutcome::RejectedHtml => {
-                eprintln!(
-                    "skipping external asset that returned HTML instead of a resource: {}",
-                    job.record.original
-                );
+                eprintln!("skipping external asset that returned HTML instead of a resource: {}", job.record.original);
                 return Ok(DownloadStatus::RejectedHtml);
             }
         }
-    } else {
-        download_record_to_file(
-            client,
-            archive_root,
-            &job.record,
-            &destination,
-            fallback_options,
-            &options.cancellation,
-        )
-        .await?;
     }
 
     Ok(DownloadStatus::Downloaded {
@@ -2082,6 +2082,7 @@ fn is_html_path(path: &Path) -> bool {
 struct StaticAssetRecoveryReport {
     recovered: usize,
     unavailable: usize,
+    integrity_failures: usize,
 }
 
 /// Recovers available assets while counting exhausted replay failures as unavailable.
@@ -2149,15 +2150,10 @@ async fn recover_missing_static_assets(
         }
 
         println!("{}", record.original);
-        let downloaded = match download_record_to_file_limited(
-            client,
-            archive_root,
-            &record,
-            &destination,
-            max_bytes,
-            false,
-            Some(fallback_options),
-            cancellation,
+        let downloaded = match download_streamed_capture(
+            client, archive_root, &record,
+            StreamTarget { root: output_dir, local_path: &target, max_bytes, reject_html: false },
+            fallback_options, cancellation,
         )
         .await
         {
@@ -2169,6 +2165,11 @@ async fn recover_missing_static_assets(
 				eprintln!("static asset snapshot unavailable: {error:#}");
 				false
 			}
+            Err(error) if error.is::<InvalidPayload>() => {
+                report.integrity_failures += 1;
+                eprintln!("static asset {}: {error:#}", target.display());
+                false
+            }
             Err(error) => return Err(error),
         };
         if downloaded {
@@ -2588,15 +2589,10 @@ async fn ensure_static_asset_alias_source(
     }
 
     println!("{}", record.original);
-    let downloaded = match download_record_to_file_limited(
-        client,
-        archive_root,
-        record,
-        &source,
-        max_bytes,
-        false,
-        Some(fallback_options),
-        cancellation,
+    let downloaded = match download_streamed_capture(
+        client, archive_root, record,
+        StreamTarget { root: output_dir, local_path: candidate, max_bytes, reject_html: false },
+        fallback_options, cancellation,
     )
     .await
     {
@@ -2604,7 +2600,7 @@ async fn ensure_static_asset_alias_source(
         Ok(LimitedDownloadOutcome::SizeLimitExceeded | LimitedDownloadOutcome::RejectedHtml) => {
             false
         }
-		Err(error) if is_unavailable_snapshot_error(&error) => {
+		Err(error) if is_unavailable_snapshot_error(&error) || error.is::<InvalidPayload>() => {
 			eprintln!("static asset alias source unavailable: {error:#}");
 			false
 		}
@@ -3453,7 +3449,7 @@ async fn fetch_record_bytes(
     loop {
         let route = client.active_route_label();
         match fetch_snapshot_response_once(client, &snapshot_url, record).await {
-            Ok(SnapshotResponseAttempt::Ready(response)) => {
+            Ok(SnapshotResponseAttempt::Ready { response, length }) => {
 				let content_type = response
 					.headers()
 					.get("x-archive-orig-content-type")
@@ -3466,6 +3462,12 @@ async fn fetch_record_bytes(
                     .with_context(|| format!("failed to read {}", record.original))
                 {
 					Ok(bytes) => {
+						verify_length(length, bytes.len() as u64)
+							.with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
+						if let Some(mut digest) = PayloadDigest::from_cdx(&record.digest) {
+							digest.update(&bytes);
+							digest.verify().with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
+						}
 						return Ok(SnapshotBody {
 							bytes: bytes.to_vec(),
 							content_type,
@@ -3476,6 +3478,9 @@ async fn fetch_record_bytes(
                             attempt = 0;
                             suppressed_retry_messages = 0;
                             continue;
+                        }
+                        if should_try_alternate_snapshot_after_error(&error, attempt) {
+                            return Err(error);
                         }
                         retry_snapshot_after_error(
                             record,
@@ -3539,7 +3544,7 @@ async fn fetch_record_bytes(
     }
 }
 
-/// Fetches buffered bytes and changes captures when a CDX-selected replay is unavailable.
+/// Fetches original bytes and changes captures when the replay is missing or fails verification.
 async fn fetch_record_bytes_with_alternate_capture(
     client: &WaybackClient,
     archive_root: &Url,
@@ -3551,20 +3556,21 @@ async fn fetch_record_bytes_with_alternate_capture(
     let mut current_snapshot_url = snapshot_url(archive_root, &current_record)?;
     let mut seen_records = HashSet::new();
     let mut alternate_switches = 0usize;
+    let mut integrity_error = None;
     remember_snapshot_record(&mut seen_records, &current_record);
 
     loop {
-        match fetch_record_bytes(client, archive_root, &current_record, cancellation).await {
+        let result = match require_comparable_digest(integrity_error.as_ref(), &current_record.digest) {
+            Ok(()) => fetch_record_bytes(client, archive_root, &current_record, cancellation).await,
+            Err(error) => Err(error.into()),
+        };
+        match result {
             Ok(bytes) => return Ok((current_record, bytes)),
             Err(error) => {
-                let Some(status) = unavailable_snapshot_error_status(&error) else {
+                let Some(reason) = alternate_capture_reason(&error) else {
                     return Err(error);
                 };
-                if !should_try_alternate_snapshot_after_status(status) {
-                    return Err(error);
-                }
-                let reason = format!("returned {status}");
-                if switch_to_alternate_snapshot(
+                let switched = switch_to_alternate_snapshot(
                     client,
                     archive_root,
                     Some(fallback_options),
@@ -3576,18 +3582,19 @@ async fn fetch_record_bytes_with_alternate_capture(
                     &reason,
                     cancellation,
                 )
-                .await?
-                {
+                .await;
+                if after_integrity_failure(switched, integrity_error.as_ref().or(Some(&error)))? {
+                    remember_integrity_failure(&mut integrity_error, error);
                     continue;
                 }
-                return Err(error);
+                return Err(integrity_error.unwrap_or(error));
             }
         }
     }
 }
 
 enum SnapshotResponseAttempt {
-    Ready(Response),
+    Ready { response: Response, length: Option<u64> },
     RetryStatus {
         status: StatusCode,
         headers: HeaderMap,
@@ -3597,163 +3604,6 @@ enum SnapshotResponseAttempt {
     },
 }
 
-async fn download_record_to_file(
-    client: &WaybackClient,
-    archive_root: &Url,
-    record: &CdxRecord,
-    destination: &Path,
-    fallback_options: &FallbackOptions,
-    cancellation: &CancellationFlag,
-) -> Result<()> {
-    let mut current_record = record.clone();
-    let mut snapshot_url = snapshot_url(archive_root, &current_record)?;
-    let mut attempt = 0usize;
-    let mut started_at = Instant::now();
-    let mut suppressed_retry_messages = 0usize;
-    let mut seen_records = HashSet::new();
-    let mut alternate_switches = 0usize;
-    remember_snapshot_record(&mut seen_records, &current_record);
-
-    loop {
-        let route = client.active_route_label();
-        match fetch_snapshot_response_once(client, &snapshot_url, &current_record).await {
-            Ok(SnapshotResponseAttempt::Ready(response)) => {
-                match stream_response_to_file(response, destination).await {
-                    Ok(()) => return Ok(()),
-                    Err(error) if is_retryable_snapshot_error(&error) => {
-                        if try_activate_ssh_for_snapshot_error(client, &current_record, &error) {
-                            attempt = 0;
-                            suppressed_retry_messages = 0;
-                            continue;
-                        }
-                        if maybe_switch_to_alternate_snapshot(
-                            client,
-                            archive_root,
-                            Some(fallback_options),
-                            &mut current_record,
-                            &mut snapshot_url,
-                            &mut seen_records,
-                            &mut alternate_switches,
-                            None,
-                            attempt,
-                            &error,
-                            cancellation,
-                        )
-                        .await?
-                        {
-                            attempt = 0;
-                            started_at = Instant::now();
-                            suppressed_retry_messages = 0;
-                            continue;
-                        }
-                        retry_snapshot_after_error(
-                            &current_record,
-                            &route,
-                            &mut attempt,
-                            started_at,
-                            &mut suppressed_retry_messages,
-                            &error,
-                            cancellation,
-                        )
-                        .await?;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Ok(SnapshotResponseAttempt::RetryStatus { status, headers }) => {
-                if try_activate_ssh_for_snapshot_status(client, &current_record, status, attempt) {
-                    attempt = 0;
-                    suppressed_retry_messages = 0;
-                    continue;
-                }
-                retry_snapshot_after_status(
-                    &current_record,
-                    &route,
-                    &mut attempt,
-                    started_at,
-                    &mut suppressed_retry_messages,
-                    &headers,
-                    status,
-                    cancellation,
-                )
-                .await?;
-            }
-            Ok(SnapshotResponseAttempt::SshFallbackStatus { status }) => {
-                if try_activate_ssh_for_snapshot_status(client, &current_record, status, attempt) {
-                    attempt = 0;
-                    suppressed_retry_messages = 0;
-                    continue;
-                }
-                bail!("Wayback returned {status} for {}", current_record.original);
-            }
-            Err(error) if is_retryable_snapshot_error(&error) => {
-                if try_activate_ssh_for_snapshot_error(client, &current_record, &error) {
-                    attempt = 0;
-                    suppressed_retry_messages = 0;
-                    continue;
-                }
-                if maybe_switch_to_alternate_snapshot(
-                    client,
-                    archive_root,
-                    Some(fallback_options),
-                    &mut current_record,
-                    &mut snapshot_url,
-                    &mut seen_records,
-                    &mut alternate_switches,
-                    None,
-                    attempt,
-                    &error,
-                    cancellation,
-                )
-                .await?
-                {
-                    attempt = 0;
-                    started_at = Instant::now();
-                    suppressed_retry_messages = 0;
-                    continue;
-                }
-                retry_snapshot_after_error(
-                    &current_record,
-                    &route,
-                    &mut attempt,
-                    started_at,
-                    &mut suppressed_retry_messages,
-                    &error,
-                    cancellation,
-                )
-                .await?;
-            }
-            Err(error)
-                if unavailable_snapshot_error_status(&error)
-                    .is_some_and(should_try_alternate_snapshot_after_status) =>
-            {
-                let status = unavailable_snapshot_error_status(&error).expect("status checked");
-                let reason = format!("returned {status}");
-                if switch_to_alternate_snapshot(
-                    client,
-                    archive_root,
-                    Some(fallback_options),
-                    &mut current_record,
-                    &mut snapshot_url,
-                    &mut seen_records,
-                    &mut alternate_switches,
-                    None,
-                    &reason,
-                    cancellation,
-                )
-                .await?
-                {
-                    attempt = 0;
-                    started_at = Instant::now();
-                    suppressed_retry_messages = 0;
-                    continue;
-                }
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LimitedDownloadOutcome {
@@ -3762,165 +3612,173 @@ enum LimitedDownloadOutcome {
     RejectedHtml,
 }
 
-async fn download_record_to_file_limited(
+/// Destination and size policy shared by primary downloads, linked resources and static recovery.
+struct StreamTarget<'a> {
+    root: &'a Path,
+    local_path: &'a Path,
+    max_bytes: u64,
+    reject_html: bool,
+}
+
+/// Downloads one complete payload atomically, trying each eligible capture identity at most once.
+async fn download_streamed_capture(
     client: &WaybackClient,
     archive_root: &Url,
     record: &CdxRecord,
-    destination: &Path,
-    max_bytes: u64,
-    reject_html: bool,
-    fallback_options: Option<&FallbackOptions>,
+    target: StreamTarget<'_>,
+    fallback: &FallbackOptions,
     cancellation: &CancellationFlag,
 ) -> Result<LimitedDownloadOutcome> {
-    let mut current_record = record.clone();
-    let mut snapshot_url = snapshot_url(archive_root, &current_record)?;
-    let mut attempt = 0usize;
-    let mut started_at = Instant::now();
-    let mut suppressed_retry_messages = 0usize;
-    let mut seen_records = HashSet::new();
-    let mut alternate_switches = 0usize;
-    remember_snapshot_record(&mut seen_records, &current_record);
+    let destination = target.root.join(target.local_path);
+    let mime = record.mimetype.to_ascii_lowercase();
+    let check_binary_body = ["image/", "audio/", "video/", "font/"]
+        .iter()
+        .any(|prefix| mime.starts_with(prefix))
+        || mime == "application/pdf";
+    let mut current = record.clone();
+    let mut url = snapshot_url(archive_root, &current)?;
+    let mut attempt = 0;
+    let mut started = Instant::now();
+    let mut suppressed = 0;
+    let mut seen = HashSet::new();
+    let mut switches = 0;
+    let mut integrity_error = None;
+    remember_snapshot_record(&mut seen, &current);
 
     loop {
         let route = client.active_route_label();
-        match fetch_snapshot_response_once(client, &snapshot_url, &current_record).await {
-            Ok(SnapshotResponseAttempt::Ready(response)) => {
-                match stream_response_to_file_limited(response, destination, max_bytes, reject_html)
-                    .await
-                {
-                    Ok(outcome) => return Ok(outcome),
-                    Err(error) if is_retryable_snapshot_error(&error) => {
-                        if try_activate_ssh_for_snapshot_error(client, &current_record, &error) {
-                            attempt = 0;
-                            suppressed_retry_messages = 0;
-                            continue;
-                        }
-                        if maybe_switch_to_alternate_snapshot(
-                            client,
-                            archive_root,
-                            fallback_options,
-                            &mut current_record,
-                            &mut snapshot_url,
-                            &mut seen_records,
-                            &mut alternate_switches,
-                            Some(max_bytes),
-                            attempt,
-                            &error,
-                            cancellation,
-                        )
-                        .await?
-                        {
-                            attempt = 0;
-                            started_at = Instant::now();
-                            suppressed_retry_messages = 0;
-                            continue;
-                        }
-                        retry_snapshot_after_error(
-                            &current_record,
-                            &route,
-                            &mut attempt,
-                            started_at,
-                            &mut suppressed_retry_messages,
-                            &error,
-                            cancellation,
-                        )
-                        .await?;
-                    }
-                    Err(error) => return Err(error),
-                }
+        let response = match require_comparable_digest(
+            integrity_error.as_ref(),
+            &current.digest,
+        ) {
+            Ok(()) => fetch_snapshot_response_once(client, &url, &current).await,
+            Err(error) => Err(error.into()),
+        };
+        let result = match response {
+            Ok(SnapshotResponseAttempt::Ready { response, length }) => {
+                stream_response_to_file(
+                    response,
+                    length,
+                    &destination,
+                    &current,
+                    &target,
+                    check_binary_body,
+                )
+                .await
             }
             Ok(SnapshotResponseAttempt::RetryStatus { status, headers }) => {
-                if try_activate_ssh_for_snapshot_status(client, &current_record, status, attempt) {
+                if try_activate_ssh_for_snapshot_status(client, &current, status, attempt) {
                     attempt = 0;
-                    suppressed_retry_messages = 0;
-                    continue;
+                    suppressed = 0;
+                } else {
+                    retry_snapshot_after_status(
+                        &current,
+                        &route,
+                        &mut attempt,
+                        started,
+                        &mut suppressed,
+                        &headers,
+                        status,
+                        cancellation,
+                    )
+                    .await?;
                 }
-                retry_snapshot_after_status(
-                    &current_record,
-                    &route,
-                    &mut attempt,
-                    started_at,
-                    &mut suppressed_retry_messages,
-                    &headers,
-                    status,
-                    cancellation,
-                )
-                .await?;
+                continue;
             }
             Ok(SnapshotResponseAttempt::SshFallbackStatus { status }) => {
-                if try_activate_ssh_for_snapshot_status(client, &current_record, status, attempt) {
+                if try_activate_ssh_for_snapshot_status(client, &current, status, attempt) {
                     attempt = 0;
-                    suppressed_retry_messages = 0;
+                    suppressed = 0;
                     continue;
                 }
-                bail!("Wayback returned {status} for {}", current_record.original);
+                bail!("Wayback returned {status} for {}", current.original);
             }
-            Err(error) if is_retryable_snapshot_error(&error) => {
-                if try_activate_ssh_for_snapshot_error(client, &current_record, &error) {
+            Err(error) => Err(error),
+        };
+
+        let reason = match &result {
+            Ok(LimitedDownloadOutcome::Downloaded) => {
+                fallback.recovery.record(CaptureEvent {
+                    record: current,
+                    local_path: target.local_path.to_owned(),
+                    outcome: "downloaded".into(),
+                    references: Vec::new(),
+                    error: None,
+                })?;
+                return Ok(LimitedDownloadOutcome::Downloaded);
+            }
+            Ok(LimitedDownloadOutcome::RejectedHtml) => {
+                "returned HTML for a binary resource".to_owned()
+            }
+            Ok(LimitedDownloadOutcome::SizeLimitExceeded) if integrity_error.is_some() => {
+                "exceeded the linked-file size cap".to_owned()
+            }
+            Ok(outcome) => return Ok(*outcome),
+            Err(error) if is_retryable_snapshot_error(error) => {
+                if try_activate_ssh_for_snapshot_error(client, &current, error) {
                     attempt = 0;
-                    suppressed_retry_messages = 0;
+                    suppressed = 0;
                     continue;
                 }
                 if maybe_switch_to_alternate_snapshot(
                     client,
                     archive_root,
-                    fallback_options,
-                    &mut current_record,
-                    &mut snapshot_url,
-                    &mut seen_records,
-                    &mut alternate_switches,
-                    Some(max_bytes),
+                    Some(fallback),
+                    &mut current,
+                    &mut url,
+                    &mut seen,
+                    &mut switches,
+                    Some(target.max_bytes),
                     attempt,
-                    &error,
+                    error,
                     cancellation,
                 )
                 .await?
                 {
                     attempt = 0;
-                    started_at = Instant::now();
-                    suppressed_retry_messages = 0;
-                    continue;
+                    started = Instant::now();
+                    suppressed = 0;
+                } else {
+                    retry_snapshot_after_error(
+                        &current,
+                        &route,
+                        &mut attempt,
+                        started,
+                        &mut suppressed,
+                        error,
+                        cancellation,
+                    )
+                    .await?;
                 }
-                retry_snapshot_after_error(
-                    &current_record,
-                    &route,
-                    &mut attempt,
-                    started_at,
-                    &mut suppressed_retry_messages,
-                    &error,
-                    cancellation,
-                )
-                .await?;
+                continue;
             }
-            Err(error)
-                if unavailable_snapshot_error_status(&error)
-                    .is_some_and(should_try_alternate_snapshot_after_status) =>
-            {
-                let status = unavailable_snapshot_error_status(&error).expect("status checked");
-                let reason = format!("returned {status}");
-                if switch_to_alternate_snapshot(
-                    client,
-                    archive_root,
-                    fallback_options,
-                    &mut current_record,
-                    &mut snapshot_url,
-                    &mut seen_records,
-                    &mut alternate_switches,
-                    Some(max_bytes),
-                    &reason,
-                    cancellation,
-                )
-                .await?
-                {
-                    attempt = 0;
-                    started_at = Instant::now();
-                    suppressed_retry_messages = 0;
-                    continue;
-                }
-                return Err(error);
-            }
-            Err(error) => return Err(error),
+            Err(error) => match alternate_capture_reason(error) {
+                Some(reason) => reason,
+                None => return result,
+            },
+        };
+        let switched = switch_to_alternate_snapshot(
+            client,
+            archive_root,
+            Some(fallback),
+            &mut current,
+            &mut url,
+            &mut seen,
+            &mut switches,
+            Some(target.max_bytes),
+            &reason,
+            cancellation,
+        )
+        .await;
+        if !after_integrity_failure(switched, integrity_error.as_ref().or(result.as_ref().err()))? {
+            return integrity_error.map_or(result, Err);
         }
+        if let Err(error) = result {
+            remember_integrity_failure(&mut integrity_error, error);
+        }
+        attempt = 0;
+        started = Instant::now();
+        suppressed = 0;
     }
 }
 
@@ -4109,6 +3967,7 @@ async fn fetch_snapshot_response_once(
 ) -> Result<SnapshotResponseAttempt> {
     let response = client
         .get(snapshot_url.clone())
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .await
         .with_context(|| format!("failed to request {}", record.original))?;
@@ -4134,7 +3993,9 @@ async fn fetch_snapshot_response_once(
             }
         })
         .with_context(|| format!("Wayback returned an error for {}", record.original))?;
-    Ok(SnapshotResponseAttempt::Ready(response))
+    let length = replay_length(status, response.headers())
+        .with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
+    Ok(SnapshotResponseAttempt::Ready { response, length })
 }
 
 async fn retry_snapshot_after_status(
@@ -4227,6 +4088,36 @@ fn is_unavailable_snapshot_status(status: StatusCode) -> bool {
 
 fn should_try_alternate_snapshot_after_status(status: StatusCode) -> bool {
     is_unavailable_snapshot_status(status)
+}
+
+/// Identifies completed but incorrect payloads and terminal replay statuses eligible for alternate dates.
+fn alternate_capture_reason(error: &anyhow::Error) -> Option<String> {
+    if let Some(invalid) = error.downcast_ref::<InvalidPayload>() {
+        return Some(format!("failed verification ({invalid})"));
+    }
+    if is_retryable_snapshot_body_error(error) {
+        return Some("failed repeatedly while reading its body".to_owned());
+    }
+    unavailable_snapshot_error_status(error)
+        .filter(|status| should_try_alternate_snapshot_after_status(*status))
+        .map(|status| format!("returned {status}"))
+}
+
+/// Keep a failed checksum as the evidence that subsequent dates must also be checkable.
+fn remember_integrity_failure(previous: &mut Option<anyhow::Error>, error: anyhow::Error) {
+    if let Some(failure) = error.downcast_ref::<InvalidPayload>()
+        && (previous.is_none() || matches!(failure, InvalidPayload::DigestMismatch { .. }))
+    {
+        *previous = Some(error);
+    }
+}
+
+/// Keep the failed validation and the index error when a replacement lookup itself fails.
+fn after_integrity_failure(lookup: Result<bool>, previous: Option<&anyhow::Error>) -> Result<bool> {
+    match previous.and_then(|error| error.downcast_ref::<InvalidPayload>()) {
+        Some(invalid) => lookup.context(invalid.clone()),
+        None => lookup,
+    }
 }
 
 /// Marks replay errors so CDX lookup failures cannot be mistaken for missing content.
@@ -4616,47 +4507,6 @@ fn should_rewrite_as_text(record: &CdxRecord, local_path: &Path) -> bool {
     text_document_kind(record, local_path).is_some()
 }
 
-async fn stream_response_to_file(response: reqwest::Response, destination: &Path) -> Result<()> {
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-    let temp_path = temp_path_for(destination);
-    let result = async {
-        let mut file = fs::File::create(&temp_path)
-            .await
-            .with_context(|| format!("failed to create {}", temp_path.display()))?;
-        let mut stream = response.bytes_stream();
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("failed while reading archived bytes")?;
-            file.write_all(&chunk)
-                .await
-                .with_context(|| format!("failed to write {}", temp_path.display()))?;
-        }
-
-        file.flush()
-            .await
-            .with_context(|| format!("failed to flush {}", temp_path.display()))?;
-        drop(file);
-        fs::rename(&temp_path, destination).await.with_context(|| {
-            format!(
-                "failed to move {} to {}",
-                temp_path.display(),
-                destination.display()
-            )
-        })?;
-        Ok(())
-    }
-    .await;
-
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path).await;
-    }
-
-    result
-}
 
 fn is_html_content_type_header(content_type: Option<&str>) -> bool {
     let Some(content_type) = content_type else {
@@ -4678,102 +4528,98 @@ fn looks_like_html_document_prefix(bytes: &[u8]) -> bool {
     prefix.starts_with("<!doctype html") || prefix.starts_with("<html")
 }
 
-async fn stream_response_to_file_limited(
+/// Streams into a private temporary file and publishes it only after all applicable checks pass.
+async fn stream_response_to_file(
     response: reqwest::Response,
+    length: Option<u64>,
     destination: &Path,
-    max_bytes: u64,
-    reject_html: bool,
+    record: &CdxRecord,
+    target: &StreamTarget<'_>,
+    check_binary_body: bool,
 ) -> Result<LimitedDownloadOutcome> {
-    let temp_path = temp_path_for(destination);
-    let result = async {
-        if reject_html {
-            let content_type = response
+    if target.reject_html
+        && is_html_content_type_header(
+            response
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok());
-            if is_html_content_type_header(content_type) {
-                return Ok(LimitedDownloadOutcome::RejectedHtml);
+                .and_then(|v| v.to_str().ok()),
+        )
+    {
+        return Ok(LimitedDownloadOutcome::RejectedHtml);
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > target.max_bytes)
+    {
+        return Ok(LimitedDownloadOutcome::SizeLimitExceeded);
+    }
+
+    let parent = destination
+        .parent()
+        .context("download destination has no parent")?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".webarchive-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    // Stage on the destination filesystem without creating published directories for rejected assets.
+    let mut staging = parent;
+    let (file, temporary) = loop {
+        match builder.tempfile_in(staging) {
+            Ok(temporary) => break temporary.into_parts(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                staging = staging
+                    .parent()
+                    .context("download output directory is missing")?;
             }
+            Err(error) => return Err(error.into()),
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > max_bytes)
-        {
+    };
+    let mut file = fs::File::from_std(file);
+    let mut digest = PayloadDigest::from_cdx(&record.digest);
+    let mut stream = response.bytes_stream();
+    let mut written = 0u64;
+    let mut prefix = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("failed while reading archived bytes")?;
+        written = written.saturating_add(chunk.len() as u64);
+        if written > target.max_bytes {
             return Ok(LimitedDownloadOutcome::SizeLimitExceeded);
         }
-
-        let mut file: Option<fs::File> = None;
-        let mut stream = response.bytes_stream();
-        let mut written = 0u64;
-        let mut checked_prefix = !reject_html;
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("failed while reading archived bytes")?;
-            if !checked_prefix && !chunk.is_empty() {
-                checked_prefix = true;
-                if looks_like_html_document_prefix(&chunk) {
-                    return Ok(LimitedDownloadOutcome::RejectedHtml);
-                }
+        if (target.reject_html || check_binary_body) && prefix.len() < 64 {
+            prefix.extend_from_slice(&chunk[..chunk.len().min(64 - prefix.len())]);
+            if looks_like_html_document_prefix(&prefix) {
+                return if target.reject_html {
+                    Ok(LimitedDownloadOutcome::RejectedHtml)
+                } else {
+                    Err(InvalidPayload::unexpected_html().into())
+                };
             }
-            written = written.saturating_add(chunk.len() as u64);
-            if written > max_bytes {
-                return Ok(LimitedDownloadOutcome::SizeLimitExceeded);
-            }
-            let handle = match file.as_mut() {
-                Some(handle) => handle,
-                None => {
-                    if let Some(parent) = destination.parent() {
-                        fs::create_dir_all(parent).await.with_context(|| {
-                            format!("failed to create directory {}", parent.display())
-                        })?;
-                    }
-                    file.insert(
-                        fs::File::create(&temp_path)
-                            .await
-                            .with_context(|| format!("failed to create {}", temp_path.display()))?,
-                    )
-                }
-            };
-            handle
-                .write_all(&chunk)
-                .await
-                .with_context(|| format!("failed to write {}", temp_path.display()))?;
         }
-
-        let mut handle = match file {
-            Some(handle) => handle,
-            None => {
-                if let Some(parent) = destination.parent() {
-                    fs::create_dir_all(parent)
-                        .await
-                        .with_context(|| format!("failed to create directory {}", parent.display()))?;
-                }
-                fs::File::create(&temp_path)
-                    .await
-                    .with_context(|| format!("failed to create {}", temp_path.display()))?
-            }
-        };
-        handle
-            .flush()
-            .await
-            .with_context(|| format!("failed to flush {}", temp_path.display()))?;
-        drop(handle);
-        fs::rename(&temp_path, destination).await.with_context(|| {
-            format!(
-                "failed to move {} to {}",
-                temp_path.display(),
-                destination.display()
-            )
-        })?;
-        Ok(LimitedDownloadOutcome::Downloaded)
+        if let Some(digest) = &mut digest {
+            digest.update(&chunk);
+        }
+        file.write_all(&chunk).await?;
     }
-    .await;
-
-    if !matches!(result, Ok(LimitedDownloadOutcome::Downloaded)) {
-        let _ = fs::remove_file(&temp_path).await;
+    verify_length(length, written)
+        .with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
+    if let Some(digest) = digest {
+        digest
+            .verify()
+            .with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
     }
-
-    result
+    file.flush().await?;
+    drop(file);
+    verify_file_structure(&temporary, destination)
+        .await
+        .with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
+    fs::create_dir_all(parent).await?;
+    temporary
+        .persist(destination)
+        .with_context(|| format!("failed to publish {}", destination.display()))?;
+    Ok(LimitedDownloadOutcome::Downloaded)
 }
 
 fn is_unlimited_extra_download_size(max_bytes: u64) -> bool {

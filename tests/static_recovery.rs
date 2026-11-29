@@ -271,11 +271,8 @@ async fn static_recovery_propagates_local_write_errors() {
 		format!("<img src='{LOCAL_DIR}/{name}'>"),
 	)
 	.unwrap();
-	let temp_path = output
-		.path()
-		.join(LOCAL_DIR)
-		.join(format!(".{name}.webarchive-downloader-rust.tmp"));
-	std::fs::create_dir_all(&temp_path).unwrap();
+	let destination = output.path().join(LOCAL_DIR).join(name);
+	std::fs::create_dir_all(&destination).unwrap();
 	mock_cdx(&server, "example.com", "domain", 200, &asset_record(name)).await;
 	Mock::given(path(format!(
 		"/web/{TIMESTAMP}id_/http://{HOST}/shared/{name}"
@@ -288,12 +285,12 @@ async fn static_recovery_propagates_local_write_errors() {
 	let stderr = String::from_utf8_lossy(&result.stderr);
 	assert_eq!(result.status.code(), Some(1), "{stderr}");
 	assert!(
-		stderr.contains("Error: repair failed: failed to create"),
+		stderr.contains("Error: repair failed: failed to publish"),
 		"{stderr}"
 	);
 	assert!(
 		!stderr.contains("static asset snapshot unavailable:"),
 		"{stderr}"
 	);
-	assert!(temp_path.is_dir());
+	assert!(destination.is_dir());
 }
