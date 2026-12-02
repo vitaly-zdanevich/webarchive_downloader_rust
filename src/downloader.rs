@@ -328,7 +328,7 @@ pub async fn download_site(
         ..DownloadReport::default()
     };
     let mut extra_download_refs = HashSet::new();
-    let mut rewritten_files: Vec<(PathBuf, TextDocumentKind)> = Vec::new();
+    let mut documents_to_remap = Vec::new();
     let mut script_referrers: HashMap<String, Vec<(PathBuf, Url)>> = HashMap::new();
     let mut js_discovery_files: Vec<TrackedJsFile> = Vec::new();
     let mut written_js_files: Vec<TrackedJsFile> = Vec::new();
@@ -358,7 +358,7 @@ pub async fn download_site(
                 report.retained_unusable_captures += usize::from(retained_unusable);
                 extra_download_refs.extend(refs);
                 if let Some(kind) = rewritten {
-                    rewritten_files.push((local_path.clone(), kind));
+                    documents_to_remap.push((local_path.clone(), kind));
                 }
                 record_script_referrers(&mapper, &local_path, page_scripts, &mut script_referrers);
                 if let Some(js_file) = js_file {
@@ -370,11 +370,15 @@ pub async fn download_site(
             }
             Ok(DownloadStatus::Skipped {
                 extra_download_refs: refs,
+                remap_kind,
                 script_referrers: page_scripts,
                 js_file,
             }) => {
                 report.skipped += 1;
                 extra_download_refs.extend(refs);
+                if let Some(kind) = remap_kind {
+                    documents_to_remap.push((local_path.clone(), kind));
+                }
                 record_script_referrers(&mapper, &local_path, page_scripts, &mut script_referrers);
                 if let Some(js_file) = js_file {
                     js_discovery_files.push(js_file);
@@ -478,7 +482,7 @@ pub async fn download_site(
 							report.extra_downloads += 1;
 							extra_download_refs.extend(refs);
 							if let Some(kind) = rewritten {
-								rewritten_files.push((local_path.clone(), kind));
+								documents_to_remap.push((local_path.clone(), kind));
 							}
 							record_script_referrers(
 								&mapper,
@@ -495,11 +499,15 @@ pub async fn download_site(
 						}
 						Ok(DownloadStatus::Skipped {
 							extra_download_refs: refs,
+							remap_kind,
 							script_referrers: page_scripts,
 							js_file,
 						}) => {
 							report.skipped += 1;
 							extra_download_refs.extend(refs);
+							if let Some(kind) = remap_kind {
+								documents_to_remap.push((local_path.clone(), kind));
+							}
 							record_script_referrers(
 								&mapper,
 								&local_path,
@@ -557,7 +565,7 @@ pub async fn download_site(
 			}
 
 			if (!candidate_remappings.is_empty() || !candidate_external_remappings.is_empty())
-				&& !rewritten_files.is_empty()
+				&& !documents_to_remap.is_empty()
 				&& !options.cancellation.is_cancelled()
 			{
 				let confirmed =
@@ -570,7 +578,7 @@ pub async fn download_site(
 				if !confirmed.is_empty() || !confirmed_external.is_empty() {
 					let updated = apply_late_path_remappings(
 						&options.output_dir,
-						&rewritten_files,
+						&documents_to_remap,
 						&confirmed,
 						&confirmed_external,
 					)
@@ -771,7 +779,7 @@ pub struct LocalLinkRepairReport {
 /// Repairs existing HTML navigation offline without downloading or inventing content.
 ///
 /// Only links with an existing HTML counterpart and no meaningful query are changed.
-/// This is explicit rather than part of resume, which promises not to overwrite files.
+/// Resume updates links to confirmed captures. Guessing a navigation counterpart is opt-in.
 pub async fn repair_local_links(root: &Path) -> Result<LocalLinkRepairReport> {
 	let root = fs::canonicalize(root).await.context("failed to open local repair directory")?;
 	ensure_nojekyll_marker(&root).await?;
@@ -1127,6 +1135,8 @@ enum DownloadStatus {
     },
     Skipped {
         extra_download_refs: Vec<String>,
+        /// Saved HTML or CSS whose links can be updated after linked captures are resolved.
+        remap_kind: Option<TextDocumentKind>,
         script_referrers: Option<(Url, Vec<String>)>,
         js_file: Option<TrackedJsFile>,
     },
@@ -1557,6 +1567,7 @@ async fn confirm_external_url_remappings(
     Ok(confirmed)
 }
 
+/// Reuses local documents for discovery and confirmed link updates without replaying them.
 fn skipped_download_status(
     mapper: &SiteMapper,
     options: &DownloadOptions,
@@ -1589,6 +1600,10 @@ fn skipped_download_status(
     };
     Ok(DownloadStatus::Skipped {
         extra_download_refs,
+        remap_kind: doc_kind.filter(|kind| {
+            options.rewrite_links && options.extra_download_max_bytes.is_some()
+                && matches!(kind, TextDocumentKind::Html | TextDocumentKind::Css)
+        }),
         script_referrers,
         js_file,
     })
@@ -1749,15 +1764,16 @@ fn build_standalone_js_rewrite_context<'a>(
     }
 }
 
+/// Updates matching links in new and resumed documents after confirming their destinations.
 async fn apply_late_path_remappings(
     output_dir: &Path,
-    rewritten_files: &[(PathBuf, TextDocumentKind)],
+    documents_to_remap: &[(PathBuf, TextDocumentKind)],
     remapped_paths: &HashMap<PathBuf, PathBuf>,
     external_url_remappings: &HashMap<String, PathBuf>,
 ) -> Result<usize> {
     let mut visited = HashSet::new();
     let mut updated_files = 0usize;
-    for (local_path, kind) in rewritten_files {
+    for (local_path, kind) in documents_to_remap {
         if !visited.insert(local_path) {
             continue;
         }
@@ -1788,7 +1804,9 @@ async fn apply_late_path_remappings(
             TextDocumentKind::JavaScript => None,
         };
         if let Some(updated) = updated {
-            write_bytes_atomic(&full_path, &utf8_bytes(updated)).await?;
+            // A saved UTF-8 document may already use non-ASCII text without a BOM.
+            let bytes = if input.is_ascii() { utf8_bytes(updated) } else { updated.into_bytes() };
+            write_bytes_atomic(&full_path, &bytes).await?;
             updated_files += 1;
         }
     }

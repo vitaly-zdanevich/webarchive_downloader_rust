@@ -6,12 +6,24 @@ use std::time::Duration;
 use url::Url;
 use webarchive_downloader_rust::cdx::{CdxQuery, MatchType, SnapshotStrategy};
 use webarchive_downloader_rust::downloader::{
-	CancellationFlag, DownloadOptions, RepairOptions, build_client, download_site,
+	CancellationFlag, DownloadOptions, DownloadReport, RepairOptions, build_client, download_site,
 	repair_output_dir,
 };
 use webarchive_downloader_rust::pathmap::SiteMapper;
 use wiremock::matchers::{path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// A complete one-pixel GIF used by the resumed image captures.
+const PIXEL_GIF: &[u8] =
+	b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+
+/// Serves a valid binary image at its Wayback replay URL.
+async fn mock_gif(server: &MockServer, timestamp: &str, original: &str) {
+	Mock::given(path(format!("/web/{timestamp}id_/{original}")))
+		.respond_with(ResponseTemplate::new(200).set_body_raw(PIXEL_GIF, "image/gif"))
+		.mount(server)
+		.await;
+}
 
 /// Supplies deterministic CDX results without contacting the Internet Archive.
 async fn mock_cdx(server: &MockServer, target: &str, match_type: &str, records: &str) {
@@ -54,6 +66,24 @@ fn options(output_dir: &Path, max_bytes: Option<u64>) -> DownloadOptions {
 		validate_links: true,
 		cancellation: CancellationFlag::new(),
 	}
+}
+
+/// Runs a host crawl against the same mock archive on each resume.
+async fn crawl_example_host(server: &MockServer, config: DownloadOptions) -> DownloadReport {
+	let query = CdxQuery::new(
+		"example.com".into(),
+		MatchType::Host,
+		SnapshotStrategy::Latest,
+		Url::parse(&server.uri()).unwrap(),
+	);
+	download_site(
+		build_client("resume-test", Duration::from_secs(5), Vec::new()).unwrap(),
+		SiteMapper::new("example.com").unwrap(),
+		query,
+		config,
+	)
+	.await
+	.unwrap()
 }
 
 /// A fresh domain download must keep same-ID posts and all alias resources in their own forums.
@@ -124,6 +154,110 @@ async fn resume_preserves_good_page_when_replay_has_disappeared() {
 	assert_eq!(report.unavailable_snapshots, 0);
 	assert_eq!(report.downloaded, 1);
 	assert!(!server.received_requests().await.unwrap().iter().any(|request| request.url.path().contains("id_/http://example.com/index.html")));
+}
+
+/// A second crawl localizes an image recovered after both referring documents were saved.
+#[tokio::test]
+async fn resume_localizes_recovered_external_image_in_saved_html_and_linked_css() {
+	let server = MockServer::start().await;
+	let output = tempfile::tempdir().unwrap();
+	let fresh = tempfile::tempdir().unwrap();
+	let timestamp = "20060101000000";
+	let page = "http://example.com/articles/index.html";
+	let style = "http://example.com/theme/main.css";
+	let image = "http://pictures.thirdparty.org/art.gif";
+	let citation = "https://history.invalid/article";
+	mock_cdx(&server, "example.com", "host", &format!("{timestamp} {page} text/html 200 PAGE 100\n")).await;
+	mock_cdx(&server, style, "exact", &format!("{timestamp} {style} text/css 200 STYLE 100\n")).await;
+	mock_capture(&server, timestamp, page, 200, &format!(
+		r#"<link rel="stylesheet" href="../theme/main.css"><img src="{image}#detail"><a href="{citation}">Source</a>"#,
+	)).await;
+	mock_capture(&server, timestamp, style, 200, &format!("body {{ background: url({image}); }}")).await;
+	let missing_image = Mock::given(path("/cdx/search/cdx"))
+		.and(query_param("url", image))
+		.and(query_param("matchType", "exact"))
+		.respond_with(ResponseTemplate::new(200).set_body_string(""))
+		.mount_as_scoped(&server).await;
+	let first = crawl_example_host(&server, options(output.path(), Some(u64::MAX))).await;
+	let html_file = output.path().join("articles/index.html");
+	let css_file = output.path().join("theme/main.css");
+	let image_file = output.path().join("_hosts/pictures.thirdparty.org/art.gif");
+	assert_eq!(first.downloaded, 2);
+	assert_eq!(first.missing_local_links, 0);
+	assert!(!image_file.exists());
+	assert!(std::fs::read_to_string(&html_file).unwrap().contains(image));
+	assert!(std::fs::read_to_string(&css_file).unwrap().contains(image));
+
+	drop(missing_image);
+	mock_cdx(&server, image, "exact", &format!("{timestamp} {image} image/gif 200 IMAGE 100\n")).await;
+	mock_gif(&server, timestamp, image).await;
+	let resumed = crawl_example_host(&server, options(output.path(), Some(u64::MAX))).await;
+	assert_eq!(resumed.downloaded, 1);
+	assert_eq!(resumed.missing_local_links, 0);
+	assert!(resumed.local_links_checked > first.local_links_checked);
+	assert_eq!(std::fs::read(&image_file).unwrap(), PIXEL_GIF);
+	let requests = server.received_requests().await.unwrap();
+	for original in [page, style] {
+		let replay = format!("/web/{timestamp}id_/{original}");
+		let replay_count = requests.iter().filter(|req| req.url.path() == replay).count();
+		assert_eq!(replay_count, 1, "{original} was replayed on resume");
+	}
+	let html = std::fs::read_to_string(&html_file).unwrap();
+	let css = std::fs::read_to_string(&css_file).unwrap();
+	assert!(html.contains(r#"src="../_hosts/pictures.thirdparty.org/art.gif#detail""#), "{html}");
+	assert!(html.contains(citation));
+	assert!(css.contains("url(../_hosts/pictures.thirdparty.org/art.gif)"), "{css}");
+
+	assert_eq!(crawl_example_host(&server, options(fresh.path(), Some(u64::MAX))).await.downloaded, 3);
+	assert_eq!(html, std::fs::read_to_string(fresh.path().join("articles/index.html")).unwrap());
+	assert_eq!(css, std::fs::read_to_string(fresh.path().join("theme/main.css")).unwrap());
+}
+
+/// Only confirmed image links change in a saved page, including in outputs without a journal.
+#[tokio::test]
+async fn resume_preserves_local_edits_unavailable_images_and_unchanged_files() {
+	let server = MockServer::start().await;
+	let output = tempfile::tempdir().unwrap();
+	let timestamp = "20060101000000";
+	let page = "http://example.com/index.html";
+	let good = "http://pictures.thirdparty.org/good.gif";
+	let bad = "http://pictures.thirdparty.org/error.gif";
+	let local = "_hosts/pictures.thirdparty.org/good.gif";
+	let html = format!(r#"<p>Curator’s note: {good}</p><img src="{good}"><img src="{bad}">"#);
+	let saved = output.path().join("index.html");
+	std::fs::write(&saved, &html).unwrap();
+	let raw_page = "http://example.com/original.html";
+	let raw_html = format!(r#"<base href="https://original.invalid/gallery/"><img src="{good}">"#);
+	let raw_path = output.path().join("original.html");
+	std::fs::write(&raw_path, &raw_html).unwrap();
+	mock_cdx(&server, "example.com", "host", &format!(
+		"{timestamp} {page} text/html 200 PAGE 100\n{timestamp} {raw_page} text/html 200 RAW 100\n"
+	)).await;
+	for url in [good, bad] {
+		mock_cdx(&server, url, "exact", &format!("{timestamp} {url} image/gif 200 IMAGE 100\n")).await;
+	}
+	mock_gif(&server, timestamp, good).await;
+	mock_capture(&server, timestamp, bad, 200, "<html><body>Missing image</body></html>").await;
+
+	let mut raw = options(output.path(), Some(u64::MAX));
+	raw.rewrite_links = false;
+	assert_eq!(crawl_example_host(&server, raw).await.downloaded, 0);
+	assert_eq!(std::fs::read_to_string(&saved).unwrap(), html);
+	assert!(!output.path().join(local).exists());
+
+	let resumed = crawl_example_host(&server, options(output.path(), Some(u64::MAX))).await;
+	assert_eq!(resumed.downloaded, 1);
+	assert_eq!(resumed.linked_files_unavailable, 1);
+	assert!(!output.path().join("_hosts/pictures.thirdparty.org/error.gif").exists());
+	let expected = html.replace(&format!(r#"src="{good}""#), &format!(r#"src="{local}""#));
+	assert_eq!(std::fs::read_to_string(&saved).unwrap(), expected);
+	assert_eq!(std::fs::read_to_string(&raw_path).unwrap(), raw_html);
+
+	std::fs::File::open(&saved).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+	let modified = std::fs::metadata(&saved).unwrap().modified().unwrap();
+	assert_eq!(crawl_example_host(&server, options(output.path(), Some(u64::MAX))).await.downloaded, 0);
+	assert_eq!(std::fs::metadata(&saved).unwrap().modified().unwrap(), modified);
+	assert_eq!(std::fs::read_to_string(&saved).unwrap(), expected);
 }
 
 /// Explicit overwrite must not replace useful content with a recognized error page.

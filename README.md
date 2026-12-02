@@ -31,7 +31,7 @@ This is an early but working Rust CLI. It:
 - downloads files sequentially to keep memory use low and avoid hammering the Internet Archive
 - retries transient Wayback CDX failures indefinitely with backoff and diagnostic retry logs
 - logs each capture timestamp, URL, and destination before downloading it
-- preserves existing files by default while re-reading archived HTML/CSS for discovery on resumed runs
+- resumes from saved HTML and CSS, updating their links when a referenced capture becomes available locally
 - writes through temporary files and renames atomically after success
 - handles Ctrl-C by stopping new downloads and reporting the partial output
 - reports the output folder size and 10 biggest files at the end
@@ -80,15 +80,19 @@ needed (linked discovery can still follow references to related subdomains):
 webarchive-downloader-rust another.by --match-type host
 ```
 
-Choose an output directory. If a previous run was interrupted, run the same command again and already completed files will be skipped:
+Choose an output directory. To resume an interrupted download, run the same command again:
 
 ```sh
 webarchive-downloader-rust another.by --output public
 ```
 
-Existing non-empty files are not overwritten by default. With rewriting and
-linked discovery enabled, their archived HTML/CSS sources are fetched again to
-discover missing content; existing binary files are skipped without refetching.
+Resume reuses existing non-empty files. With rewriting and linked discovery
+enabled, it reads saved HTML, CSS, and recorded references to find missing
+content. If it recovers an image from another host, for example, it updates the
+image URL in the saved page or stylesheet to point to the local file. This works
+on saved UTF-8 documents even if their Wayback replay has disappeared. A raw
+HTML page with its own `<base href>` needs a full rewrite before a browser can
+resolve links relative to the saved page.
 New downloads are written through temporary files before being renamed into
 place. If Wayback's CDX index
 points at a snapshot that now returns a permanent missing status such as 404,
@@ -191,7 +195,7 @@ or allow unlimited file sizes.
 Do not pass `--limit`, `--no-rewrite`, or `--max-extra-download-size-mib 0` for
 this mode. Add `--ssh USER@HOST` only for a working, trusted SSH route. A normal
 run against an existing output directory reuses local pages and saved original
-references without replacing files. `--recover-existing` additionally retries
+references, and updates links to recovered files. `--recover-existing` additionally retries
 recognizable local HTML error pages and replaces them only after a usable
 capture is found. Back up the output first and keep using the same directory;
 do not delete it between recovery attempts. `--repair-output` alone only
@@ -388,8 +392,8 @@ indexed host, port spelling, or session-query variant that maps to the same loca
 file. An uncapped exact CDX result that includes redirects can also supply the
 successful captures for the same URL and date range during verification.
 
-These fixes apply to newly rewritten downloads. Existing files are skipped by
-default, and `--recover-existing` does not repair encoding or script corruption
+These encoding and script fixes apply to newly rewritten downloads.
+`--recover-existing` does not repair encoding or script corruption
 in otherwise usable pages. Preserve the current output and use a new output
 directory when testing a fresh download with these fixes. The downloader still
 keeps one selected version per URL, not a historical timeline.

@@ -679,7 +679,8 @@ pub(crate) fn remap_local_css_paths(
 /// Updates already-rewritten local references and newly recovered external subresource URLs
 /// in one HTML document when late extra-download discovery resolves final on-disk paths.
 ///
-/// Returns `Ok(None)` when no reference changed so untouched files stay unmodified.
+/// A saved page with its own base URL needs a full rewrite before file-relative links work.
+/// Returns `Ok(None)` for such pages and when no reference changed.
 pub(crate) fn remap_local_html_paths(
 	input: &str,
 	current_local_path: &Path,
@@ -694,11 +695,16 @@ pub(crate) fn remap_local_html_paths(
 	};
 	let remapper_ref = &remapper;
 	let mut output = Vec::with_capacity(input.len());
+	let has_base_href = Cell::new(false);
 	let mut style_text = String::new();
 	let mut script_text = String::new();
 	let javascript_script = Rc::new(Cell::new(true));
 	let settings = Settings {
 		element_content_handlers: vec![
+			element!("base[href]", |_| {
+				has_base_href.set(true);
+				Ok(())
+			}),
 			element!("script", {
 				let javascript_script = Rc::clone(&javascript_script);
 				move |element| {
@@ -813,7 +819,7 @@ pub(crate) fn remap_local_html_paths(
 		.end()
 		.context("failed to finish HTML reference remapping")?;
 
-	if !remapper.changed.get() {
+	if has_base_href.get() || !remapper.changed.get() {
 		return Ok(None);
 	}
 	String::from_utf8(output)

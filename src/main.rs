@@ -70,7 +70,7 @@ struct Cli {
     #[arg(long)]
     overwrite: bool,
 
-	/// Retry recognized local HTML error pages while preserving all other existing files.
+	/// Retry recognized local HTML error pages and replace them when a usable capture is found.
 	#[arg(long, conflicts_with_all = ["overwrite", "validate_only", "repair_output", "repair_local_links", "list"])]
 	recover_existing: bool,
 
