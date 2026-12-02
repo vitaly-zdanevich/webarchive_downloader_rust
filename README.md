@@ -47,6 +47,7 @@ This is an early but working Rust CLI. It:
 - queries Wayback directly for missing local static assets that were not present in the initial CDX result
 - creates conservative local aliases for obvious static asset filename variants, such as `screen4.jpg` to an archived `screenshot4.jpg`
 - creates topic aliases only after exact Wayback recovery and only within the destination forum directory using structural identity (post anchors, topic/post query hashes, or same-row post-anchor corroboration); bare titles never establish topic identity and shared post IDs never cross subdomains or separate forums
+- fixes links to phpBB posts after topic aliases are saved. For example, a link to `#20827` becomes `#p20827` when the destination contains only the latter spelling
 - retains unresolved links and resource references instead of hiding gaps in the local mirror
 - validates generated local links after download and reports missing files
 - writes to `public/` by default, which matches GitLab Pages conventions
@@ -281,7 +282,7 @@ Useful options:
 --max-extra-download-size-mib N
 --timeout-seconds N
 --ssh USER@HOST  (repeatable)
---user-agent "webarchive-downloader-rust/0.5.1 your-email@example.com"
+--user-agent "webarchive-downloader-rust/0.5.2 your-email@example.com"
 ```
 
 ## GitHub Pages
@@ -444,10 +445,13 @@ It also reports image elements that still have neither `src`
 nor `srcset`, because those cannot render but do not have a target path to
 validate. By default this is a warning so partial museum builds can still
 finish. Use `--strict-validate-links` to return exit code 2 when missing local
-links, script links escaping the project, source-less images, or recognized unusable HTML pages remain, or
+links, mismatched phpBB post fragments, script links escaping the project,
+source-less images, or recognized unusable HTML pages remain, or
 `--no-validate-links` to skip the pass.
 The summary separates missing link occurrences from distinct missing target
-paths. `failed: 0` means no terminal download errors, not a complete mirror.
+paths. For phpBB spelling mismatches, validation counts each destination page
+and requested fragment once across all referring links.
+`failed: 0` means no terminal download errors, not a complete mirror.
 `retained unusable captures` counts newly saved HTML placeholders for which no
 usable fallback was found; their archived bytes are kept instead of deleted.
 `unusable HTML files` checks the final output, including files retained from

@@ -1258,12 +1258,15 @@ fn reference_fragment(href: &str) -> Option<&str> {
 /// Recognizes phpBB's numeric post anchors, excluding shared template IDs such as `top`.
 fn anchor_variants(fragment: &str) -> Vec<String> {
     let normalized = normalize_anchor_id(fragment);
-	let number = normalized.strip_prefix('p').unwrap_or(&normalized);
-	if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Vec::new();
-    }
+	let Some(number) = phpbb_post_number(&normalized) else { return Vec::new() };
 
 	vec![number.to_owned(), format!("p{number}")]
+}
+
+/// Recognizes ASCII digits with an optional lowercase `p`, preserving leading zeroes.
+pub(crate) fn phpbb_post_number(anchor: &str) -> Option<&str> {
+	let number = anchor.strip_prefix('p').unwrap_or(anchor);
+	(!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())).then_some(number)
 }
 
 fn normalize_anchor_id(input: &str) -> String {

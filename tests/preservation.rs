@@ -95,9 +95,10 @@ async fn fresh_domain_download_keeps_topic_aliases_in_the_destination_forum() {
 	let mapper = SiteMapper::new("example.com").unwrap();
 	let mut records = String::new();
 	for (host, label) in [("example.com", "PRIMARY POST"), ("other.example.com", "OTHER POST")] {
+		let (requested, actual) = if host == "example.com" { ("42", "p42") } else { ("p42", "42") };
 		for (path, mime, body) in [
-			("forums/index.htm", "text/html", "<a href='viewtopic.php?p=42#p42'>Shared title</a>".to_owned()),
-			("forums/viewtopic.php?t=1", "text/html", format!("<title>Forum :: View topic - Shared title</title><p id='p42'>{label}</p><link href='style.css'><script src='script.js'></script><img src='logo.gif'>")),
+			("forums/index.htm", "text/html", format!("<a href='viewtopic.php?p=42#{requested}'>Shared title</a>")),
+			("forums/viewtopic.php?t=1", "text/html", format!("<title>Forum :: View topic - Shared title</title><p id='{actual}'>{label}</p><a href='#{requested}'>This post</a><link href='style.css'><script src='script.js'></script><img src='logo.gif'>")),
 			("forums/style.css", "text/css", "body { color: black; }".to_owned()),
 			("forums/script.js", "application/javascript", "void 0;".to_owned()),
 			("forums/logo.gif", "image/gif", "mock image".to_owned()),
@@ -125,12 +126,67 @@ async fn fresh_domain_download_keeps_topic_aliases_in_the_destination_forum() {
 		let bytes = std::fs::read(output.path().join(&alias)).unwrap();
 		assert!(String::from_utf8_lossy(&bytes).contains(label));
 		assert_eq!(bytes, std::fs::read(output.path().join(source)).unwrap());
+		let actual = if host == "example.com" { "p42" } else { "42" };
+		let index = std::fs::read_to_string(output.path().join(alias.with_file_name("index.htm"))).unwrap();
+		assert!(index.contains(&format!("{}#{actual}", alias.file_name().unwrap().to_str().unwrap())), "{index}");
+		assert!(String::from_utf8_lossy(&bytes).contains(&format!("href=\"#{actual}\"")));
 	}
 	let missing = mapper.local_path_for_url("http://empty.example.com/forums/viewtopic.php?p=42", "text/html").unwrap();
 	assert!(!output.path().join(&missing).exists());
 	let validation = webarchive_downloader_rust::link_validation::validate_local_links(output.path()).unwrap();
 	assert_eq!(validation.missing.len(), 1, "{:?}", validation.missing);
 	assert_eq!(validation.missing[0].target, output.path().join(missing));
+}
+
+/// A fresh CLI download must fix confirmed post fragments even with validation disabled.
+#[tokio::test]
+async fn fresh_download_uses_the_saved_phpbb_post_spelling() {
+	let server = MockServer::start().await;
+	let timestamp = "20060101000000";
+	let index = r#"<a href="../forums/viewtopic.php?t=13#20827">Post</a><area href="../forums/viewtopic.php?t=13#p77">"#;
+	let topic = concat!(
+		"<article id=p20827>Post</article><a name='&#55;7'>Old post</a><a href='#20827'>Self</a>",
+		"<i id='17'></i><i id='p17'></i><a href='#17'>Exact</a><a href='#p17'>Also exact</a>",
+		"<b id='%31'></b><b id='p1'></b><a href='#%31'>Exact encoded ID</a>",
+		"<!-- <a name='p2'> --><script>let example = '<p id=p3>'</script>",
+		"<template><div id='p4'></div></template><input name='p5'><i data-id='p6'></i><i id='P7'></i>",
+		"<a href='#2'></a><a href='#3'></a><a href='#4'></a><a href='#5'></a><a href='#6'></a><a href='#7'></a>",
+		"<a href='#20827?extra'>Unrelated fragment</a><a href='#top'>Top</a>"
+	);
+	let topic_url = "http://example.com/forums/viewtopic.php?t=13";
+	let captures = [("http://example.com/guides/contents.html", index), (topic_url, topic)];
+	let mut records = String::new();
+	for (original, html) in captures {
+		records.push_str(&format!("{timestamp} {original} text/html 200 MOCK 100\n"));
+		mock_capture(&server, timestamp, original, 200, html).await;
+	}
+	mock_cdx(&server, "example.com", "host", &records).await;
+	let topic_path = SiteMapper::new("example.com").unwrap().local_path_for_url(topic_url, "text/html").unwrap();
+	for raw in [false, true] {
+		let output = tempfile::tempdir().unwrap();
+		let mut cli = std::process::Command::new(env!("CARGO_BIN_EXE_webarchive-downloader-rust"));
+		cli.args(["example.com", "--match-type", "host", "--archive-root", &server.uri(), "--max-extra-download-size-mib", "0",
+			"--no-validate-links", "--output"]).arg(output.path());
+		if raw { cli.arg("--no-rewrite"); }
+		let result = tokio::task::spawn_blocking(move || cli.output().unwrap()).await.unwrap();
+		assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+		let contents = std::fs::read_to_string(output.path().join("guides/contents.html")).unwrap();
+		let post = std::fs::read_to_string(output.path().join(&topic_path)).unwrap();
+		if raw {
+			assert_eq!(contents, index);
+			assert_eq!(post, topic);
+			continue;
+		}
+		assert!(String::from_utf8_lossy(&result.stdout).contains("updated 3 phpBB post links"));
+		assert!(contents.contains(&format!("../{}#p20827", topic_path.display())), "{contents}");
+		assert!(contents.contains(&format!("../{}#77", topic_path.display())), "{contents}");
+		assert!(post.contains("href=\"#p20827\""), "{post}");
+		for fragment in ["17", "p17", "%31", "2", "3", "4", "5", "6", "7", "20827?extra", "top"] {
+			assert!(post.contains(&format!("href='#{fragment}'")), "{fragment}: {post}");
+		}
+		let validated = webarchive_downloader_rust::link_validation::validate_local_links(output.path()).unwrap();
+		assert!(validated.mismatched_post_fragments.is_empty());
+	}
 }
 
 /// Resume must use local pages to discover missing resources without replaying good HTML.

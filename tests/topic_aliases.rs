@@ -143,3 +143,31 @@ fn topic_aliases_preserve_source_permissions() {
 	let metadata = fs::metadata(root.path().join("forums/viewtopic.php__q_missing.html")).unwrap();
 	assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
 }
+/// Strict validation counts distinct mistyped fragments on each destination and leaves the source intact.
+#[test]
+fn strict_validation_reports_only_proven_post_spelling_mismatches() {
+	let archive = tempfile::tempdir().unwrap();
+	let root = archive.path();
+	let topic = "viewtopic.php__q_topic.html";
+	write(root, &format!("forums/{topic}"), "<div id=p20827></div><a name='77'></a><b id='p8'></b>");
+	write(root, &format!("_hosts/other.example/forums/{topic}"), "<a name=20827></a>");
+	write(root, "other.html", "<div id=p20827></div>");
+	let links = format!(
+		"<a href='forums/{topic}?a=1&amp;b=2#%32%30%38%32%37'></a><area href='forums/{topic}#20827'>\
+		 <a href='forums/{topic}#p77'></a><a href='_hosts/other.example/forums/{topic}#p20827'></a>\
+		 <a href='other.html#20827'></a><a href='forums/{topic}#999'></a><form action='forums/{topic}#8'></form>\
+		 <a href='https://elsewhere.invalid/forums/{topic}#8'></a><a href='//elsewhere.invalid/forums/{topic}#8'></a>"
+	);
+	write(root, "index.html", &links);
+	write(root, "based.html", format!("<a href='forums/{topic}#8'></a><base href='https://elsewhere.invalid/'>"));
+	let result = std::process::Command::new(env!("CARGO_BIN_EXE_webarchive-downloader-rust"))
+		.args(["--validate-only", "--strict-validate-links", "--output"]).arg(root).output().unwrap();
+	let log = String::from_utf8(result.stdout).unwrap();
+	assert_eq!(result.status.code(), Some(2), "{log}");
+	assert!(log.contains("repairable phpBB post fragments: 3"), "{log}");
+	for fragment in ["forums/{topic}#20827 -> #p20827", "forums/{topic}#p77 -> #77",
+		"_hosts/other.example/forums/{topic}#p20827 -> #20827"] {
+		assert!(log.contains(&fragment.replace("{topic}", topic)), "{log}");
+	}
+	assert_eq!(fs::read_to_string(root.join("index.html")).unwrap(), links);
+}

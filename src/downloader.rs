@@ -33,7 +33,7 @@ use crate::download_refs::{
     is_eligible_external_subresource_url, is_interactive_forum_extra_reference,
 };
 use crate::link_validation::{
-    ReferenceOrigin, collect_html_files, extract_typed_document_references,
+    PostAnchorIndex, ReferenceOrigin, collect_html_files, extract_typed_document_references,
     repair_local_navigation_html, resolve_local_reference, validate_local_links,
 };
 use crate::recovery::{AliasEvent, CaptureEvent, RecoveryState, record_alias_event};
@@ -92,6 +92,8 @@ pub struct DownloadReport {
     pub missing_image_sources: usize,
     /// Static JavaScript links that escape a subpath deployment.
     pub escaping_script_links: usize,
+    /// Distinct phpBB post fragments with a proven spelling mismatch after validation.
+    pub mismatched_post_fragments: usize,
 	/// Recognized error/redirect pages remaining in the final output after validation.
 	pub unusable_html_files: usize,
     pub output_dir: PathBuf,
@@ -126,6 +128,8 @@ pub struct RepairReport {
     pub missing_image_sources: usize,
     /// Static JavaScript links that escape a subpath deployment.
     pub escaping_script_links: usize,
+    /// Distinct phpBB post fragments with a proven spelling mismatch after validation.
+    pub mismatched_post_fragments: usize,
 	/// Recognized error/redirect pages remaining in the final output after validation.
 	pub unusable_html_files: usize,
     pub output_dir: PathBuf,
@@ -617,6 +621,10 @@ pub async fn download_site(
                 println!("created {directory_aliases} local directory index aliases");
             }
             report.aliases_created += alias_report.created + directory_aliases;
+            let post_links = rewrite_phpbb_post_links(&options.output_dir, &options.cancellation).await?;
+            if post_links > 0 {
+                println!("updated {post_links} phpBB post links to their saved anchors");
+            }
         }
 
         if let Some(max_bytes) = options.extra_download_max_bytes
@@ -711,6 +719,8 @@ pub async fn download_site(
 		report.unusable_html_files = validation_report.unusable_html.len();
         report.escaping_script_links = validation_report.escaping_script_links.len();
         validation_report.print_escaping_script_links(&options.output_dir);
+        report.mismatched_post_fragments = validation_report.mismatched_post_fragments.len();
+        validation_report.print_post_fragment_mismatches(&options.output_dir);
 		println!("unusable HTML files: {}", report.unusable_html_files);
         println!(
             "validated {} local links; missing {}; unique missing targets {}; images without source {}",
@@ -765,6 +775,29 @@ pub async fn download_site(
     }
 
     Ok(report)
+}
+
+/// Rewrites outgoing post links once all downloaded topics and their aliases are available.
+async fn rewrite_phpbb_post_links(root: &Path, cancellation: &CancellationFlag) -> Result<usize> {
+	let root = fs::canonicalize(root).await?;
+	let mut files = Vec::new();
+	collect_html_files(&root, &mut files)?;
+	let mut anchors = PostAnchorIndex::new(&files);
+	if anchors.is_empty() {
+		return Ok(0);
+	}
+	let mut updated = 0;
+	for file in files {
+		if cancellation.is_cancelled() { break; }
+		let input = fs::read(&file).await.with_context(|| format!("failed to read {}", file.display()))?;
+		let (output, count) = anchors.rewrite_html(&root, &file, &input)
+			.with_context(|| format!("failed to rewrite post links in {}", file.display()))?;
+		if count > 0 {
+			write_bytes_atomic(&file, &output).await?;
+			updated += count;
+		}
+	}
+	Ok(updated)
 }
 
 /// Counts local navigation changes independently of downloaded or aliased files.
@@ -926,6 +959,8 @@ pub async fn repair_output_dir(
 		report.unusable_html_files = validation_report.unusable_html.len();
         report.escaping_script_links = validation_report.escaping_script_links.len();
         validation_report.print_escaping_script_links(&options.output_dir);
+        report.mismatched_post_fragments = validation_report.mismatched_post_fragments.len();
+        validation_report.print_post_fragment_mismatches(&options.output_dir);
 		println!("unusable HTML files: {}", report.unusable_html_files);
         println!(
             "validated {} local links; missing {}; unique missing targets {}; images without source {}",

@@ -1,3 +1,8 @@
+mod post_anchors;
+
+pub use post_anchors::PostFragmentMismatch;
+pub(crate) use post_anchors::PostAnchorIndex;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -109,9 +114,22 @@ pub struct LinkValidationReport {
 	pub unusable_html: Vec<PathBuf>,
 	/// Static script URLs that resolve outside a project mounted below the origin root.
 	pub escaping_script_links: BTreeSet<(PathBuf, String)>,
+	/// Distinct topic/fragment pairs with a proven alternative on the same page.
+	pub mismatched_post_fragments: BTreeSet<PostFragmentMismatch>,
 }
 
 impl LinkValidationReport {
+	/// Prints distinct target fragments separately from missing files eligible for Wayback recovery.
+	pub fn print_post_fragment_mismatches(&self, root: &Path) {
+		if !self.mismatched_post_fragments.is_empty() {
+			println!("repairable phpBB post fragments: {}", self.mismatched_post_fragments.len());
+			for mismatch in self.mismatched_post_fragments.iter().take(20) {
+				let target = mismatch.target.strip_prefix(root).unwrap_or(&mismatch.target);
+				println!("phpBB post fragment: {}#{} -> #{}", target.display(), mismatch.requested, mismatch.actual);
+			}
+		}
+	}
+
 	/// Prints script locations separately from missing files that Wayback can recover.
 	pub fn print_escaping_script_links(&self, root: &Path) {
 		for (script, href) in self.escaping_script_links.iter().take(20) {
@@ -162,7 +180,7 @@ pub(crate) fn extract_typed_document_references(
 ///
 /// The scan checks ordinary attributes, `srcset`, inline CSS, CSS files, common
 /// JavaScript string references, legacy applet/object attributes, meta refresh
-/// targets, and image elements that are missing both `src` and `srcset`.
+/// targets, phpBB post fragment spellings, and images missing both `src` and `srcset`.
 /// Validation is read-only; unresolved references remain intact for future recovery.
 pub fn validate_local_links(root: &Path) -> Result<LinkValidationReport> {
     let root = normalize_path(root);
@@ -172,6 +190,7 @@ pub fn validate_local_links(root: &Path) -> Result<LinkValidationReport> {
     files.sort();
 
     let mut report = LinkValidationReport::default();
+    let mut post_anchors = PostAnchorIndex::new(&files);
     let mut scripts: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
     for file in files {
         if is_script_file(&file) {
@@ -186,6 +205,11 @@ pub fn validate_local_links(root: &Path) -> Result<LinkValidationReport> {
 				}
                 let html_report = extract_html_references(&input)
                     .with_context(|| format!("failed to parse {}", file.display()))?;
+                for href in html_report.post_links {
+                    if let Some(mismatch) = post_anchors.mismatch(&root, &file, &href)? {
+                        report.mismatched_post_fragments.insert(mismatch);
+                    }
+                }
                 for src in &html_report.scripts {
                     if let Some(script) = resolve_local_reference(&root, &file, src) {
                         scripts.entry(script).or_default().insert(file.clone());
@@ -278,6 +302,8 @@ struct HtmlReferenceReport {
     missing_image_sources: Vec<String>,
     /// Sources of executable script elements, for checking document-relative script URLs.
     scripts: Vec<String>,
+    /// Anchor and area links with fragments on pages whose URL base is known.
+    post_links: Vec<String>,
 }
 
 fn is_embedded_subresource_link(element: &lol_html::html_content::Element<'_, '_>) -> bool {
@@ -305,6 +331,8 @@ fn extract_html_references(input: &str) -> Result<HtmlReferenceReport> {
     let references = Rc::new(RefCell::new(Vec::new()));
     let missing_image_sources = Rc::new(RefCell::new(Vec::new()));
     let scripts = RefCell::new(Vec::new());
+    let post_links = RefCell::new(Vec::new());
+    let has_base = Cell::new(false);
     {
         let script_text_references = Rc::clone(&references);
         let style_attr_references = Rc::clone(&references);
@@ -327,11 +355,16 @@ fn extract_html_references(input: &str) -> Result<HtmlReferenceReport> {
 				}),
                 element!("*[href]", {
                     let references = Rc::clone(&references);
+                    let post_links = &post_links;
+                    let has_base = &has_base;
                     move |element| {
                         let tag = element.tag_name();
-                        if !tag.eq_ignore_ascii_case("base")
-                            && let Some(value) = decoded_attribute(element, "href")
-                        {
+                        if tag == "base" {
+                            has_base.set(true);
+                        } else if let Some(value) = decoded_attribute(element, "href") {
+                            if matches!(tag.as_str(), "a" | "area") && value.contains('#') {
+                                post_links.borrow_mut().push(value.clone());
+                            }
                             let origin = if tag.eq_ignore_ascii_case("link")
                                 && is_embedded_subresource_link(element)
                             {
@@ -517,6 +550,7 @@ fn extract_html_references(input: &str) -> Result<HtmlReferenceReport> {
         .map(RefCell::into_inner)?;
 
     Ok(HtmlReferenceReport {
+        post_links: if has_base.get() { Vec::new() } else { post_links.into_inner() },
         scripts: scripts.into_inner(),
         references,
         missing_image_sources,
@@ -788,6 +822,14 @@ pub(crate) fn repair_local_navigation_html(
 	file: &Path,
 	input: &[u8],
 ) -> Result<(Vec<u8>, usize)> {
+	rewrite_navigation_hrefs(input, |href| Ok(existing_html_navigation_target(root, file, href)))
+}
+
+/// Applies a change to an anchor or area's HTML attribute value, preserving pages with a base URL.
+fn rewrite_navigation_hrefs(
+	input: &[u8],
+	mut replacement: impl FnMut(&str) -> Result<Option<String>>,
+) -> Result<(Vec<u8>, usize)> {
 	let mut output = Vec::with_capacity(input.len());
 	let repaired = Cell::new(0);
 	let has_base = Cell::new(false);
@@ -797,8 +839,7 @@ pub(crate) fn repair_local_navigation_html(
 				element!("base[href]", |_| { has_base.set(true); Ok(()) }),
 				element!("a[href], area[href]", |element| {
 					if let Some(href) = element.get_attribute("href")
-						&& let Some(replacement) = existing_html_navigation_target(root, file, &href)
-					{
+						&& let Some(replacement) = replacement(&href)? {
 						element.set_attribute("href", &replacement)?;
 						repaired.set(repaired.get() + 1);
 					}
