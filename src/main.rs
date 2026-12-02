@@ -90,7 +90,7 @@ struct Cli {
     #[arg(long)]
     no_validate_links: bool,
 
-    /// Return exit code 2 for missing links, source-less images, or recognized HTML error pages.
+    /// Return exit code 2 for missing links, script URLs escaping the project, source-less images, or HTML error pages.
     #[arg(long, conflicts_with = "no_validate_links")]
     strict_validate_links: bool,
 
@@ -218,7 +218,7 @@ async fn run(started_at: Instant) -> Result<ExitCode> {
         } else if report.integrity_failures > 0 {
             ExitCode::FAILURE
         } else if cli.strict_validate_links
-            && (report.missing_local_links > 0 || report.missing_image_sources > 0 || report.unusable_html_files > 0)
+            && (report.missing_local_links > 0 || report.missing_image_sources > 0 || report.unusable_html_files > 0 || report.escaping_script_links > 0)
         {
             ExitCode::from(2)
         } else {
@@ -260,7 +260,7 @@ async fn run(started_at: Instant) -> Result<ExitCode> {
     } else if report.integrity_failures > 0 {
         ExitCode::FAILURE
     } else if cli.strict_validate_links
-        && (report.missing_local_links > 0 || report.missing_image_sources > 0 || report.unusable_html_files > 0)
+        && (report.missing_local_links > 0 || report.missing_image_sources > 0 || report.unusable_html_files > 0 || report.escaping_script_links > 0)
     {
         ExitCode::from(2)
     } else {
@@ -330,7 +330,8 @@ fn validate_output_dir(output_dir: &Path, strict: bool) -> Result<ExitCode> {
 	for file in report.unusable_html.iter().take(20) {
 		println!("unusable HTML: {}", file.strip_prefix(output_dir).unwrap_or(file).display());
 	}
-    if strict && (!report.missing.is_empty() || !report.missing_image_sources.is_empty() || !report.unusable_html.is_empty()) {
+    report.print_escaping_script_links(output_dir);
+    if strict && (!report.escaping_script_links.is_empty() || !report.missing.is_empty() || !report.missing_image_sources.is_empty() || !report.unusable_html.is_empty()) {
         Ok(ExitCode::from(2))
     } else {
         Ok(ExitCode::SUCCESS)
@@ -379,6 +380,7 @@ fn print_repair_report(report: &webarchive_downloader_rust::downloader::RepairRe
     println!("  aliases: {}", report.aliases_created);
     println!("  checked links: {}", report.local_links_checked);
     println!("  missing links: {}", report.missing_local_links);
+    println!("  script links escaping the project: {}", report.escaping_script_links);
     println!("  unique missing targets: {}", report.unique_missing_targets);
     println!("  images without source: {}", report.missing_image_sources);
 	println!("  unusable HTML files: {}", report.unusable_html_files);
@@ -426,6 +428,7 @@ fn print_download_report(report: &webarchive_downloader_rust::downloader::Downlo
     println!("  aliases: {}", report.aliases_created);
     println!("  checked links: {}", report.local_links_checked);
     println!("  missing links: {}", report.missing_local_links);
+    println!("  script links escaping the project: {}", report.escaping_script_links);
     println!("  unique missing targets: {}", report.unique_missing_targets);
     println!("  images without source: {}", report.missing_image_sources);
 	println!("  unusable HTML files: {}", report.unusable_html_files);

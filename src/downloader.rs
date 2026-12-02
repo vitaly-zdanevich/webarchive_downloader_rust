@@ -1,3 +1,5 @@
+mod scripts;
+
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -44,7 +46,6 @@ use crate::pathmap::{
 use crate::retry::{format_retry_delay, should_try_ssh_after_status};
 use crate::rewrite::{
     RewriteContext, remap_local_css_paths, remap_local_html_paths, rewrite_css, rewrite_html,
-    rewrite_javascript,
 };
 use crate::soft_redirect::is_unusable_html_capture;
 use crate::text_encoding::{TextDocumentKind, decode_text, utf8_bytes};
@@ -89,6 +90,8 @@ pub struct DownloadReport {
     /// Distinct missing filesystem targets, not reference occurrences.
     pub unique_missing_targets: usize,
     pub missing_image_sources: usize,
+    /// Static JavaScript links that escape a subpath deployment.
+    pub escaping_script_links: usize,
 	/// Recognized error/redirect pages remaining in the final output after validation.
 	pub unusable_html_files: usize,
     pub output_dir: PathBuf,
@@ -121,6 +124,8 @@ pub struct RepairReport {
     /// Distinct missing filesystem targets, not reference occurrences.
     pub unique_missing_targets: usize,
     pub missing_image_sources: usize,
+    /// Static JavaScript links that escape a subpath deployment.
+    pub escaping_script_links: usize,
 	/// Recognized error/redirect pages remaining in the final output after validation.
 	pub unusable_html_files: usize,
     pub output_dir: PathBuf,
@@ -331,7 +336,6 @@ pub async fn download_site(
     let mut documents_to_remap = Vec::new();
     let mut script_referrers: HashMap<String, Vec<(PathBuf, Url)>> = HashMap::new();
     let mut js_discovery_files: Vec<TrackedJsFile> = Vec::new();
-    let mut written_js_files: Vec<TrackedJsFile> = Vec::new();
 
     let primary_total = jobs.len();
     for (index, job) in jobs.into_iter().enumerate() {
@@ -362,9 +366,6 @@ pub async fn download_site(
                 }
                 record_script_referrers(&mapper, &local_path, page_scripts, &mut script_referrers);
                 if let Some(js_file) = js_file {
-                    if js_file.written_in_this_run {
-                        written_js_files.push(js_file.clone());
-                    }
                     js_discovery_files.push(js_file);
                 }
             }
@@ -491,9 +492,6 @@ pub async fn download_site(
 								&mut script_referrers,
 							);
 							if let Some(js_file) = js_file {
-								if js_file.written_in_this_run {
-									written_js_files.push(js_file.clone());
-								}
 								js_discovery_files.push(js_file);
 							}
 						}
@@ -592,12 +590,12 @@ pub async fn download_site(
 			}
         }
 
-        if !written_js_files.is_empty() && !options.cancellation.is_cancelled() {
-            let rewritten_js = rewrite_standalone_js_files(
+        if !js_discovery_files.is_empty() && !options.cancellation.is_cancelled() {
+            let rewritten_js = scripts::rewrite_standalone_scripts(
                 &options.output_dir,
                 &mapper,
                 &known_paths,
-                &written_js_files,
+                &js_discovery_files,
                 &script_referrers,
             )
             .await?;
@@ -711,6 +709,8 @@ pub async fn download_site(
         report.unique_missing_targets = validation_report.unique_missing_targets();
         report.missing_image_sources = validation_report.missing_image_sources.len();
 		report.unusable_html_files = validation_report.unusable_html.len();
+        report.escaping_script_links = validation_report.escaping_script_links.len();
+        validation_report.print_escaping_script_links(&options.output_dir);
 		println!("unusable HTML files: {}", report.unusable_html_files);
         println!(
             "validated {} local links; missing {}; unique missing targets {}; images without source {}",
@@ -924,6 +924,8 @@ pub async fn repair_output_dir(
         report.unique_missing_targets = validation_report.unique_missing_targets();
         report.missing_image_sources = validation_report.missing_image_sources.len();
 		report.unusable_html_files = validation_report.unusable_html.len();
+        report.escaping_script_links = validation_report.escaping_script_links.len();
+        validation_report.print_escaping_script_links(&options.output_dir);
 		println!("unusable HTML files: {}", report.unusable_html_files);
         println!(
             "validated {} local links; missing {}; unique missing targets {}; images without source {}",
@@ -1161,6 +1163,8 @@ async fn download_one(
 		fallback_options.recovery.record(CaptureEvent {
 			record: requested, local_path,
 			outcome: if is_unavailable_snapshot_error(error) { "unavailable" } else { "failed" }.into(),
+			script_content_type: None,
+			page_scripts: None,
 			references: Vec::new(), error: Some(format!("{error:#}")),
 		})?;
 	}
@@ -1193,7 +1197,7 @@ fn resumed_references(mapper: &SiteMapper, options: &DownloadOptions, fallback: 
 			if url.host_str().is_some_and(|host| mapper.is_related_host(host)) {
 				references.push(url.to_string());
 			} else if options.include_external_assets
-				&& extracted.origin == ReferenceOrigin::EmbeddedSubresource
+				&& extracted.origin != ReferenceOrigin::Navigation
 				&& (base_is_related || doc_kind == TextDocumentKind::Css)
 				&& is_eligible_external_subresource_url(&url)
 			{
@@ -1207,7 +1211,7 @@ fn resumed_references(mapper: &SiteMapper, options: &DownloadOptions, fallback: 
 				if url.host_str().is_some_and(|host| mapper.is_related_host(host)) {
 					references.push(url.to_string());
 				} else if options.include_external_assets
-					&& extracted.origin == ReferenceOrigin::EmbeddedSubresource
+					&& extracted.origin != ReferenceOrigin::Navigation
 					&& (base_is_related || doc_kind == TextDocumentKind::Css)
 					&& is_eligible_external_subresource_url(&url)
 				{
@@ -1223,6 +1227,14 @@ fn resumed_references(mapper: &SiteMapper, options: &DownloadOptions, fallback: 
 		if let Some(original) = original {
 			references.push(original);
 		} else if !relative.to_string_lossy().contains("__q_") && !target.is_file() {
+			if relative.file_name().is_some_and(|name| name.to_string_lossy().starts_with("wayback-script-"))
+				&& fallback.recovery.page_scripts(&job.local_path).is_some_and(|(_, scripts)| scripts.iter().any(|src| {
+					mapper.local_path_for_url(src, "application/javascript")
+						.is_ok_and(|script| scripts::is_variant_of(relative, &script))
+				}))
+			{
+				continue;
+			}
 			let mut original_path = relative.to_owned();
 			if let Some(name) = relative.file_name().and_then(|name| name.to_str())
 				&& [".php.html", ".cgi.html", ".asp.html", ".aspx.html", ".jsp.html", ".cfm.html"].iter().any(|suffix| name.ends_with(suffix)) {
@@ -1353,6 +1365,8 @@ async fn download_one_inner(
 			eprintln!("keeping existing {}: no usable replacement capture found", job.local_path.display());
 			fallback_options.recovery.record(CaptureEvent {
 				record, local_path: job.local_path.clone(), outcome: "replacement_unusable".into(),
+				script_content_type: None,
+				page_scripts: None,
 				references: extra_download_refs, error: Some("Existing file retained; replacement is an HTML error/redirect".into()),
 			})?;
 			return Ok(skipped_download_status(
@@ -1392,6 +1406,8 @@ async fn download_one_inner(
 						record,
 						local_path: job.local_path.clone(),
 						outcome: "downloaded".into(),
+						script_content_type: body.content_type.clone(),
+						page_scripts: None,
 						references: js_refs,
 						error: None,
 					})?;
@@ -1436,6 +1452,8 @@ async fn download_one_inner(
 							"downloaded"
 						}
 						.into(),
+						script_content_type: None,
+						page_scripts: page_script_referrers.as_ref().map(|(base, scripts)| (base.to_string(), scripts.clone())),
 						references: extra_download_refs.clone(),
 						error: None,
 					})?;
@@ -1453,6 +1471,8 @@ async fn download_one_inner(
 			fallback_options.recovery.record(CaptureEvent {
 				record, local_path: job.local_path.clone(),
 				outcome: if retained_unusable { "unusable" } else { "downloaded" }.into(),
+				script_content_type: None,
+				page_scripts: None,
 				references: extra_download_refs, error: None,
 			})?;
         }
@@ -1576,10 +1596,11 @@ fn skipped_download_status(
     doc_kind: Option<TextDocumentKind>,
     local_bytes: &[u8],
 ) -> Result<DownloadStatus> {
-    let extra_download_refs =
+    let mut extra_download_refs =
         resumed_references(mapper, options, fallback_options, job, local_bytes)?;
     let script_referrers = if options.rewrite_links && doc_kind == Some(TextDocumentKind::Html) {
-        Url::parse(&job.record.original).ok().and_then(|original_url| {
+        fallback_options.recovery.page_scripts(&job.local_path).or_else(|| {
+            let original_url = Url::parse(&job.record.original).ok()?;
             let (effective_base, scripts) =
                 extract_html_script_references(&String::from_utf8_lossy(local_bytes), &original_url);
             (!scripts.is_empty()).then_some((effective_base, scripts))
@@ -1587,12 +1608,21 @@ fn skipped_download_status(
     } else {
         None
     };
+    if options.extra_download_max_bytes.is_some() && options.include_external_assets
+        && let Some((base, scripts)) = &script_referrers
+        && base.host_str().is_some_and(|host| mapper.is_related_host(host))
+    {
+        extra_download_refs.extend(scripts.iter().filter(|src| Url::parse(src).is_ok_and(|url| {
+            url.host_str().is_some_and(|host| !mapper.is_related_host(host))
+                && is_eligible_external_subresource_url(&url)
+        })).cloned());
+    }
     let js_file = if options.rewrite_links && doc_kind == Some(TextDocumentKind::JavaScript) {
         Url::parse(&job.record.original).ok().map(|original_url| TrackedJsFile {
             local_path: job.local_path.clone(),
             canonical_key: canonical_extra_reference_key(mapper, &job.record.original),
             original_url,
-            content_type: None,
+            content_type: fallback_options.recovery.script_content_type(&job.local_path),
             written_in_this_run: false,
         })
     } else {
@@ -1662,18 +1692,14 @@ async fn collect_pending_js_referrer_references(
         let bytes = fs::read(&full_path)
             .await
             .with_context(|| format!("failed to read {}", full_path.display()))?;
-        let text = match decode_text(
-            &bytes,
-            js_file.content_type.as_deref(),
-            TextDocumentKind::JavaScript,
-        ) {
-            Ok(text) => text,
-            Err(_) => Cow::Owned(String::from_utf8_lossy(&bytes).into_owned()),
-        };
+        let (archived, _) = scripts::archived_bytes(output_dir, js_file, &bytes).await?;
+        let text = decode_text(&archived, js_file.content_type.as_deref(), TextDocumentKind::JavaScript)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&archived));
         for base in pending_bases {
-            let refs = extract_related_references(
+            let refs = crate::download_refs::extract_references_with_script_base(
                 &text,
                 &base,
+                &js_file.original_url,
                 mapper,
                 TextDocumentKind::JavaScript,
                 include_external_assets,
@@ -1682,86 +1708,6 @@ async fn collect_pending_js_referrer_references(
         }
     }
     Ok(())
-}
-
-async fn rewrite_standalone_js_files(
-    output_dir: &Path,
-    mapper: &SiteMapper,
-    known_paths: &HashMap<String, PathBuf>,
-    written_js_files: &[TrackedJsFile],
-    script_referrers: &HashMap<String, Vec<(PathBuf, Url)>>,
-) -> Result<usize> {
-    let mut visited = HashSet::new();
-    let mut updated_files = 0usize;
-    for js_file in written_js_files {
-        if !visited.insert(&js_file.local_path) {
-            continue;
-        }
-        let full_path = output_dir.join(&js_file.local_path);
-        if !full_path.is_file() {
-            continue;
-        }
-        let bytes = fs::read(&full_path)
-            .await
-            .with_context(|| format!("failed to read {}", full_path.display()))?;
-        let text = decode_text(
-            &bytes,
-            js_file.content_type.as_deref(),
-            TextDocumentKind::JavaScript,
-        )
-        .with_context(|| format!("failed to decode {}", full_path.display()))?;
-
-        let context = build_standalone_js_rewrite_context(
-            js_file,
-            script_referrers.get(&js_file.canonical_key),
-            known_paths,
-            mapper,
-        )?;
-        let rewritten = rewrite_javascript(&text, &context);
-        if rewritten != text {
-            write_bytes_atomic(&full_path, &utf8_bytes(rewritten)).await?;
-            updated_files += 1;
-        }
-    }
-    Ok(updated_files)
-}
-
-fn build_standalone_js_rewrite_context<'a>(
-    js_file: &TrackedJsFile,
-    referrers: Option<&Vec<(PathBuf, Url)>>,
-    known_paths: &'a HashMap<String, PathBuf>,
-    mapper: &'a SiteMapper,
-) -> Result<RewriteContext<'a>> {
-    let Some(referrers) = referrers.filter(|referrers| !referrers.is_empty()) else {
-        return RewriteContext::new_with_mapper(
-            js_file.original_url.as_str(),
-            js_file.local_path.clone(),
-            known_paths,
-            mapper,
-        );
-    };
-    let unique_dirs: HashSet<&Path> = referrers
-        .iter()
-        .map(|(path, _)| path.parent().unwrap_or_else(|| Path::new("")))
-        .collect();
-    if unique_dirs.len() == 1 {
-        let mut sorted = referrers.clone();
-        sorted.sort_by(|left, right| {
-            left.0
-                .cmp(&right.0)
-                .then_with(|| left.1.as_str().cmp(right.1.as_str()))
-        });
-        let (ref_path, ref_base) = sorted.into_iter().next().unwrap();
-        RewriteContext::new_with_mapper(ref_base.as_str(), ref_path, known_paths, mapper)
-    } else {
-        Ok(RewriteContext::new_with_mapper(
-            js_file.original_url.as_str(),
-            js_file.local_path.clone(),
-            known_paths,
-            mapper,
-        )?
-        .with_root_relative_only())
-    }
 }
 
 /// Updates matching links in new and resumed documents after confirming their destinations.
@@ -3720,6 +3666,8 @@ async fn download_streamed_capture(
                     record: current,
                     local_path: target.local_path.to_owned(),
                     outcome: "downloaded".into(),
+                    script_content_type: None,
+                    page_scripts: None,
                     references: Vec::new(),
                     error: None,
                 })?;
@@ -6718,11 +6666,9 @@ mod tests {
         assert!(saved_js.contains(r#"var icon = "icon.gif";"#), "{saved_js}");
     }
 
-    /// A standalone `.js` file shared across HTML pages at multiple directory depths must
-    /// rewrite absolute/root-relative URLs to site-root-relative `/...` paths and keep bare
-    /// relative strings untouched rather than emitting a broken depth-specific `../` prefix.
+    /// Each loading page must reach the archived basket under arbitrary hosting prefixes.
     #[tokio::test]
-    async fn download_site_rewrites_multi_depth_shared_js_as_root_relative() {
+    async fn download_site_keeps_shared_script_navigation_inside_each_project_mount() {
         use wiremock::matchers::{path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -6739,7 +6685,8 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string(format!(
                 "{timestamp} {index_url} text/html 200 INDEX 100\n\
                  {timestamp} {sub_url} text/html 200 SUB 100\n\
-                 {timestamp} {js_url} application/javascript 200 JS 100\n"
+                 {timestamp} {js_url} application/javascript 200 JS 100\n\
+                 {timestamp} http://example.com/general/basket.htm text/html 200 BASKET 100\n"
             )))
             .expect(1)
             .mount(&server)
@@ -6777,7 +6724,7 @@ mod tests {
             .await;
         Mock::given(path(format!("/web/{timestamp}id_/{js_url}")))
             .respond_with(ResponseTemplate::new(200).set_body_string(
-                r#"var rel = "local.gif"; var abs = "http://example.com/photo";"#,
+                r#"function buy() { document.location.href = "/general/basket.htm#cart"; } var photo = "http://example.com/photo";"#,
             ))
             .expect(1)
             .mount(&server)
@@ -6788,6 +6735,9 @@ mod tests {
             .mount(&server)
             .await;
 
+        Mock::given(path(format!("/web/{timestamp}id_/http://example.com/general/basket.htm")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<p>Preserved basket</p>"))
+            .mount(&server).await;
         let report = download_site(
             build_client("shared-js-test", Duration::from_secs(5), Vec::new()).unwrap(),
             SiteMapper::new("example.com").unwrap(),
@@ -6812,15 +6762,27 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(report.downloaded, 4);
+        assert_eq!(report.downloaded, 5);
         assert_eq!(report.missing_local_links, 0);
-        assert!(output.path().join("photo.jpg").is_file());
-
-        let saved_js = std::fs::read_to_string(output.path().join("js/shared.js")).unwrap();
-        assert_eq!(
-            saved_js,
-            r#"var rel = "local.gif"; var abs = "/photo.jpg";"#
-        );
+        assert_eq!(report.escaping_script_links, 0);
+        for mount in ["https://pages.invalid/smallrockets.com/", "https://pages.invalid/collection/games/"] {
+            let mount = Url::parse(mount).unwrap();
+            for page in ["index.html", "sub/page.html"] {
+                let document = mount.join(page).unwrap();
+                let html = std::fs::read_to_string(output.path().join(page)).unwrap();
+                let (_, sources) = extract_html_script_references(&html, &document);
+                assert_eq!(sources.len(), 1, "{html}");
+                let script_url = Url::parse(&sources[0]).unwrap();
+                let local_script = script_url.path().strip_prefix(mount.path()).unwrap();
+                let script = std::fs::read_to_string(output.path().join(local_script)).unwrap();
+                let destinations: Vec<_> = crate::javascript::strings(&script).into_iter()
+                    .map(|literal| document.join(&literal.value).unwrap()).collect();
+                assert_eq!(destinations, [mount.join("general/basket.htm#cart").unwrap(), mount.join("photo.jpg").unwrap()]);
+                for url in destinations {
+                    assert!(output.path().join(url.path().strip_prefix(mount.path()).unwrap()).is_file());
+                }
+            }
+        }
     }
 
     /// Scoped external subresource recovery fetches embedded assets on unrelated non-tracker

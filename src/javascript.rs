@@ -1,11 +1,12 @@
 //! Parses static JavaScript strings without confusing comments, regexes or template text with code.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use lol_html::html_content::Element;
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{BinaryExpression, Expression, StringLiteral};
+use oxc_ast::ast::{Argument, BinaryExpression, ExportAllDeclaration, ExportFromDeclaration,
+	Expression, ImportDeclaration, ImportExpression, NewExpression, StringLiteral};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
@@ -17,6 +18,25 @@ pub(crate) struct StaticString {
 	pub value: String,
 	/// A concatenation operand is a URL fragment, not a standalone resource reference.
 	pub is_concatenated: bool,
+	pub base: LiteralBase,
+}
+
+/// Static module specifiers and explicit import.meta URLs resolve at the script, unlike DOM URLs.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(crate) enum LiteralBase {
+	#[default]
+	Document,
+	ModuleSpecifier,
+	ImportMeta,
+}
+
+impl StaticString {
+	/// A bare module specifier is resolved by an import map or package loader.
+	pub fn is_bare_specifier(&self) -> bool {
+		self.base == LiteralBase::ModuleSpecifier
+			&& !self.value.starts_with('/') && !self.value.starts_with("./")
+			&& !self.value.starts_with("../") && url::Url::parse(&self.value).is_err()
+	}
 }
 
 /// Collects literals in source order; unsupported or invalid code is left untouched.
@@ -38,6 +58,7 @@ pub(crate) fn strings(input: &str) -> Vec<StaticString> {
 		input,
 		strings: Vec::new(),
 		concatenated: HashSet::new(),
+		bases: HashMap::new(),
 	};
 	collector.visit_program(&parsed.program);
 	collector.strings.sort_by_key(|string| string.range.start);
@@ -49,6 +70,7 @@ struct StringCollector<'s> {
 	input: &'s str,
 	strings: Vec<StaticString>,
 	concatenated: HashSet<u32>,
+	bases: HashMap<u32, LiteralBase>,
 }
 
 impl StringCollector<'_> {
@@ -67,6 +89,38 @@ impl StringCollector<'_> {
 }
 
 impl<'a> Visit<'a> for StringCollector<'_> {
+	fn visit_import_declaration(&mut self, node: &ImportDeclaration<'a>) {
+		self.bases.insert(node.source.span.start, LiteralBase::ModuleSpecifier);
+		walk::walk_import_declaration(self, node);
+	}
+
+	fn visit_export_from_declaration(&mut self, node: &ExportFromDeclaration<'a>) {
+		self.bases.insert(node.source.span.start, LiteralBase::ModuleSpecifier);
+		walk::walk_export_from_declaration(self, node);
+	}
+
+	fn visit_export_all_declaration(&mut self, node: &ExportAllDeclaration<'a>) {
+		self.bases.insert(node.source.span.start, LiteralBase::ModuleSpecifier);
+		walk::walk_export_all_declaration(self, node);
+	}
+
+	fn visit_import_expression(&mut self, node: &ImportExpression<'a>) {
+		if let Expression::StringLiteral(literal) = &node.source {
+			self.bases.insert(literal.span.start, LiteralBase::ModuleSpecifier);
+		}
+		walk::walk_import_expression(self, node);
+	}
+
+	fn visit_new_expression(&mut self, node: &NewExpression<'a>) {
+		if matches!(&node.callee, Expression::Identifier(id) if id.name == "URL")
+			&& let [Argument::StringLiteral(path), Argument::StaticMemberExpression(base)] = node.arguments.as_slice()
+			&& base.property.name == "url" && matches!(base.object, Expression::ImportMeta(_))
+		{
+			self.bases.insert(path.span.start, LiteralBase::ImportMeta);
+		}
+		walk::walk_new_expression(self, node);
+	}
+
 	fn visit_binary_expression(&mut self, expression: &BinaryExpression<'a>) {
 		if expression.operator.as_str() == "+" {
 			self.mark_concatenated_operand(&expression.left);
@@ -89,6 +143,7 @@ impl<'a> Visit<'a> for StringCollector<'_> {
 				quote,
 				value: literal.value.to_string(),
 				is_concatenated: self.concatenated.contains(&literal.span.start),
+				base: self.bases.get(&literal.span.start).copied().unwrap_or_default(),
 			});
 		}
 	}

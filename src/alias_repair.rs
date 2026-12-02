@@ -1490,6 +1490,8 @@ mod tests {
             },
             local_path: PathBuf::from(format!("forums/{t1_file}")),
             outcome: "downloaded".to_owned(),
+            script_content_type: None,
+            page_scripts: None,
             references: vec!["http://www.example.com/forums/viewtopic.php?t=2".to_owned()],
             error: None,
         };
@@ -1748,6 +1750,8 @@ mod tests {
                 },
                 local_path: PathBuf::from(format!("forums/{topic_file}")),
                 outcome: "downloaded".to_owned(),
+                script_content_type: None,
+                page_scripts: None,
                 references: vec![
                     "http://www.example.com/forums/viewtopic.php?t=10269&view=next".to_owned(),
                     "http://www.example.com/forums/viewtopic.php?t=10269&view=previous".to_owned(),
@@ -1766,6 +1770,8 @@ mod tests {
                 },
                 local_path: PathBuf::from(format!("forums/{next_file}")),
                 outcome: "unusable".to_owned(),
+                script_content_type: None,
+                page_scripts: None,
                 references: Vec::new(),
                 error: None,
             },

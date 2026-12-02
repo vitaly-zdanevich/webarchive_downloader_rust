@@ -20,6 +20,131 @@ fn rewrite(input: &str) -> String {
 	rewrite_html(input, &context).unwrap()
 }
 
+/// Strict validation must catch an origin-root navigation even when its target exists in the mirror.
+#[test]
+fn strict_validation_checks_a_shared_script_from_its_loading_pages() {
+	let output = tempfile::tempdir().unwrap();
+	let root = output.path();
+	for dir in ["general", "games/deep", "assets"] {
+		std::fs::create_dir_all(root.join(dir)).unwrap();
+	}
+	std::fs::write(root.join("index.html"), "<script src='assets/basket.js'></script>").unwrap();
+	std::fs::write(root.join("games/deep/item.html"), "<script src='../../assets/basket.js'></script>").unwrap();
+	std::fs::write(root.join("general/basket.htm"), "Basket").unwrap();
+	std::fs::write(root.join("badge.gif"), b"root badge").unwrap();
+	std::fs::write(root.join("assets/basket.js"), concat!(
+		"function buy(){ document.location.href = '/general/basket.htm'; }\n",
+		"image.src = 'badge.gif'; // 'comment.gif'\n",
+	)).unwrap();
+	let validation = || Command::new(env!("CARGO_BIN_EXE_webarchive-downloader-rust"))
+		.args(["--validate-only", "--strict-validate-links", "--output"]).arg(root).output().unwrap();
+	let broken = validation();
+	let log = String::from_utf8(broken.stdout).unwrap();
+	assert_eq!(broken.status.code(), Some(2), "{log}");
+	assert!(log.contains("assets/basket.js") && log.contains("/general/basket.htm"), "{log}");
+	assert!(log.contains("games/deep/badge.gif"), "{log}");
+	assert!(!log.contains("comment.gif"), "{log}");
+
+	std::fs::write(root.join("games/deep/badge.gif"), b"nested badge").unwrap();
+	std::fs::write(root.join("assets/basket.js"), "image.src = 'badge.gif';").unwrap();
+	assert!(validation().status.success());
+}
+
+/// New loading pages and deleted script copies can be recovered without replaying the script.
+#[tokio::test]
+async fn resume_rebuilds_contextual_scripts_from_the_archived_source() {
+	use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+	use wiremock::Request;
+
+	let server = MockServer::start().await;
+	let output = tempfile::tempdir().unwrap();
+	let expanded = Arc::new(AtomicBool::new(false));
+	let timestamp = "20060101000000";
+	let records = |path: &str, mime: &str| format!("{timestamp} http://example.com/{path} {mime} 200 MOCK 100\n");
+	let initial = records("index.html", "text/html") + &records("js/basket.js", "application/javascript")
+		+ &records("general/basket.htm", "text/html");
+	let extra = records("games/deep/item.html", "text/html");
+	Mock::given(path("/cdx/search/cdx")).and(query_param("matchType", "domain"))
+		.respond_with({
+			let expanded = Arc::clone(&expanded);
+			move |_: &Request| ResponseTemplate::new(200).set_body_string(
+				if expanded.load(Ordering::Relaxed) { format!("{initial}{extra}") } else { initial.clone() }
+			)
+		}).mount(&server).await;
+	let script = "// 買い物\nfunction buy(){ document.location.href = '/general/basket.htm#cart'; }";
+	let (original_bytes, _, malformed) = encoding_rs::SHIFT_JIS.encode(script);
+	assert!(!malformed);
+	let sri = |bytes: &[u8]| format!("sha384-{}", data_encoding::BASE64.encode(
+		ring::digest::digest(&ring::digest::SHA384, bytes).as_ref(),
+	));
+	let page = format!(r#"<script defer src="/js/basket.js#shop" integrity="{}"></script><script src="/js/basket.js" integrity="sha384-invalid"></script>"#, sri(&original_bytes));
+	for (path_name, body) in [
+		("index.html", page.as_str()), ("games/deep/item.html", page.as_str()), ("general/basket.htm", "<p>Basket</p>"),
+		("js/basket.js", script),
+	] {
+		let response = if path_name == "js/basket.js" {
+			ResponseTemplate::new(200).set_body_raw(original_bytes.as_ref(), "application/javascript; charset=Shift_JIS")
+		} else { ResponseTemplate::new(200).set_body_string(body) };
+		Mock::given(path(format!("/web/{timestamp}id_/http://example.com/{path_name}")))
+			.respond_with(response).expect(1).mount(&server).await;
+	}
+	let crawl = async || {
+		let mut command = Command::new(env!("CARGO_BIN_EXE_webarchive-downloader-rust"));
+		command.args(["example.com", "--archive-root", &server.uri(), "--strict-validate-links", "--output"])
+			.arg(output.path());
+		let result = tokio::task::spawn_blocking(move || command.output().unwrap()).await.unwrap();
+		assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+	};
+	crawl().await;
+	let site_root = output.path();
+	assert!(std::fs::read_to_string(site_root.join("js/basket.js")).unwrap().contains("'general/basket.htm#cart'"));
+	expanded.store(true, Ordering::Relaxed);
+	crawl().await;
+	let mount = url::Url::parse("https://host.invalid/exhibits/smallrockets.com/").unwrap();
+	let mut copied = None;
+	for page in ["index.html", "games/deep/item.html"] {
+		let html = std::fs::read_to_string(site_root.join(page)).unwrap();
+		let src = html.split_once("src=\"").unwrap().1.split('"').next().unwrap();
+		assert!(html.contains("defer") && src.ends_with("#shop"), "{html}");
+		let document = mount.join(page).unwrap();
+		let url = document.join(src).unwrap();
+		let script = url.path().strip_prefix(mount.path()).unwrap();
+		let body = std::fs::read_to_string(site_root.join(script)).unwrap();
+		assert!(body.contains("買い物"), "{body}");
+		assert!(html.contains(&format!(r#"integrity="{}""#, sri(body.as_bytes()))), "{html}");
+		assert!(html.contains(r#"integrity="sha384-invalid""#), "{html}");
+		let href = body.split('\'').nth(1).unwrap();
+		assert_eq!(document.join(href).unwrap(), mount.join("general/basket.htm#cart").unwrap());
+		if script != "js/basket.js" { copied = Some((site_root.join(script), body)); }
+	}
+	let (copy, body) = copied.unwrap();
+	std::fs::remove_file(&copy).unwrap();
+	crawl().await;
+	assert_eq!(std::fs::read_to_string(copy).unwrap(), body);
+	assert!(server.received_requests().await.unwrap().iter().all(|request| {
+		request.url.query_pairs().all(|(_, value)| !value.contains("wayback-script-"))
+	}));
+}
+
+/// Module specifiers resolve against the external file while DOM URLs use its loading page.
+#[test]
+fn validates_module_imports_and_import_meta_urls_against_the_script() {
+	let output = tempfile::tempdir().unwrap();
+	let root = output.path();
+	std::fs::create_dir_all(root.join("pages")).unwrap();
+	std::fs::create_dir_all(root.join("assets")).unwrap();
+	std::fs::write(root.join("pages/item.html"), "<script type=module src='../assets/main.mjs'></script>").unwrap();
+	std::fs::write(root.join("assets/main.mjs"), concat!(
+		"import './other.mjs'; export * from './other.mjs'; import('lib.js');",
+		"new URL('logo.gif', import.meta.url); location.href = 'next.html';"
+	)).unwrap();
+	std::fs::write(root.join("assets/other.mjs"), "export {};").unwrap();
+	std::fs::write(root.join("pages/next.html"), "Next").unwrap();
+	let report = validate_local_links(root).unwrap();
+	assert_eq!(report.missing.len(), 1, "{:?}", report.missing);
+	assert_eq!(report.missing[0].target, root.join("assets/logo.gif"));
+}
+
 /// Escaped double quotes must be decoded before HTML parsing and escaped on insertion.
 #[test]
 fn double_quoted_html_string_retains_valid_quotes() {

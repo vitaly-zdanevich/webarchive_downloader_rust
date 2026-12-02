@@ -18,6 +18,12 @@ pub(crate) struct CaptureEvent {
 	pub local_path: PathBuf,
 	pub outcome: String,
 	pub references: Vec<String>,
+	/// Effective document base and script sources before HTML links were localized.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub page_scripts: Option<(String, Vec<String>)>,
+	/// Archived JavaScript transport charset for decoding the original bytes on resume.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub script_content_type: Option<String>,
 	pub error: Option<String>,
 }
 
@@ -125,6 +131,19 @@ impl RecoveryState {
 			.map(|entry| entry.references.clone()).unwrap_or_default()
 	}
 
+	/// Recovers the original resolution context for scripts on an already saved page.
+	pub fn page_scripts(&self, path: &Path) -> Option<(url::Url, Vec<String>)> {
+		let state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+		let (base, scripts) = state.captures.get(path)?.page_scripts.as_ref()?;
+		Some((url::Url::parse(base).ok()?, scripts.clone()))
+	}
+
+	/// Reads the replay content type recorded alongside a standalone script.
+	pub fn script_content_type(&self, path: &Path) -> Option<String> {
+		self.0.lock().unwrap_or_else(|poison| poison.into_inner()).captures.get(path)?
+			.script_content_type.clone()
+	}
+
 	/// Looks up a previously saved original URL without guessing a query hash.
 	pub fn original_for_path(&self, path: &Path) -> Option<String> {
 		self.0.lock().unwrap_or_else(|poison| poison.into_inner()).captures.get(path)
@@ -153,6 +172,8 @@ mod tests {
 		let event = CaptureEvent {
 			record: CdxRecord { timestamp: "20260917000000".into(), original: "http://example.com/".into(), mimetype: "text/html".into(), status_code: 200, digest: "A".into(), length: None },
 			local_path: "index.html".into(), outcome: "downloaded".into(),
+			script_content_type: None,
+			page_scripts: None,
 			references: vec!["http://example.com/topic.php?t=7".into()], error: None,
 		};
 		let state = RecoveryState::open(root.path()).unwrap();

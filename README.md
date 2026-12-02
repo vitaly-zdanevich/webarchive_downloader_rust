@@ -281,7 +281,7 @@ Useful options:
 --max-extra-download-size-mib N
 --timeout-seconds N
 --ssh USER@HOST  (repeatable)
---user-agent "webarchive-downloader-rust/0.5.0 your-email@example.com"
+--user-agent "webarchive-downloader-rust/0.5.1 your-email@example.com"
 ```
 
 ## GitHub Pages
@@ -386,6 +386,16 @@ are still processed. Runtime-generated URLs are otherwise left unchanged, so
 static analysis cannot guarantee that every dynamically selected resource is found.
 Building from source requires Rust 1.97 or newer for the parser dependency.
 
+An ordinary URL in an external script, such as `document.location.href =
+'/general/basket.htm'`, resolves against the page that loaded it. If pages at
+different depths need different relative URLs, the downloader saves each
+distinct version beside the original script and updates those pages' script
+tags. The archive can then be served at the domain root or under a GitHub Pages
+project path. Module imports and URLs based on `import.meta.url` resolve in the
+script's directory. Script integrity hashes that verified the archived bytes
+are updated to verify the published copy. Resume can rebuild these copies from
+the original replay bytes saved in `.wayback-state/script-sources/`.
+
 Fallback downloads track the exact indexed original URL and timestamp separately
 from normalized local paths. A failed replay must not prevent trying another
 indexed host, port spelling, or session-query variant that maps to the same local
@@ -426,12 +436,15 @@ can contain historical content. Common cPanel/hosting placeholder paths such as
 placeholder images are skipped.
 
 After post-processing, the downloader scans local references in generated HTML,
-CSS, and common inline JavaScript strings, then reports references whose target
-file is missing. It also reports image elements that still have neither `src`
+CSS, and static JavaScript strings. It checks standalone scripts from each
+known loading directory. It also reports script links that escape a project
+subpath, even when a file with the same path exists in the archive. With no
+known loading page, it can still check origin-root URLs and module dependencies.
+It also reports image elements that still have neither `src`
 nor `srcset`, because those cannot render but do not have a target path to
 validate. By default this is a warning so partial museum builds can still
 finish. Use `--strict-validate-links` to return exit code 2 when missing local
-links, source-less images, or recognized unusable HTML pages remain, or
+links, script links escaping the project, source-less images, or recognized unusable HTML pages remain, or
 `--no-validate-links` to skip the pass.
 The summary separates missing link occurrences from distinct missing target
 paths. `failed: 0` means no terminal download errors, not a complete mirror.

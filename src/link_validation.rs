@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -79,7 +79,7 @@ macro_rules! collect_guarded_attr {
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// A local reference whose rewritten target does not exist in the output tree.
 pub struct MissingLocalLink {
-    /// HTML or CSS file that contains the missing reference.
+    /// HTML, CSS, or JavaScript file that contains the missing reference.
     pub source: PathBuf,
     /// Reference text as it appeared in the source file.
     pub href: String,
@@ -107,9 +107,18 @@ pub struct LinkValidationReport {
     pub missing_image_sources: Vec<MissingImageSource>,
 	/// Existing HTML files recognized as redirects or missing-content/error placeholders.
 	pub unusable_html: Vec<PathBuf>,
+	/// Static script URLs that resolve outside a project mounted below the origin root.
+	pub escaping_script_links: BTreeSet<(PathBuf, String)>,
 }
 
 impl LinkValidationReport {
+	/// Prints script locations separately from missing files that Wayback can recover.
+	pub fn print_escaping_script_links(&self, root: &Path) {
+		for (script, href) in self.escaping_script_links.iter().take(20) {
+			println!("script link escapes project: {} -> {href}", script.strip_prefix(root).unwrap_or(script).display());
+		}
+	}
+
 	/// Counts distinct missing paths independently of how many pages reference them.
 	pub fn unique_missing_targets(&self) -> usize {
 		self.missing.iter().map(|link| &link.target).collect::<HashSet<_>>().len()
@@ -120,6 +129,8 @@ impl LinkValidationReport {
 pub(crate) enum ReferenceOrigin {
     Navigation,
     EmbeddedSubresource,
+    /// A module specifier or a URL explicitly resolved against import.meta.url.
+    ScriptRelative,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -147,7 +158,7 @@ pub(crate) fn extract_typed_document_references(
 	}
 }
 
-/// Validates local references in generated HTML and CSS files.
+/// Validates local references in generated HTML, CSS, and standalone JavaScript.
 ///
 /// The scan checks ordinary attributes, `srcset`, inline CSS, CSS files, common
 /// JavaScript string references, legacy applet/object attributes, meta refresh
@@ -155,12 +166,18 @@ pub(crate) fn extract_typed_document_references(
 /// Validation is read-only; unresolved references remain intact for future recovery.
 pub fn validate_local_links(root: &Path) -> Result<LinkValidationReport> {
     let root = normalize_path(root);
+    let root = if root.as_os_str().is_empty() { std::env::current_dir()? } else { root };
     let mut files = Vec::new();
     collect_candidate_files(&root, &mut files)?;
     files.sort();
 
     let mut report = LinkValidationReport::default();
+    let mut scripts: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
     for file in files {
+        if is_script_file(&file) {
+            scripts.entry(file).or_default();
+            continue;
+        }
         let input = read_lossy(&file)?;
         let references =
             if is_html_file(&file) {
@@ -169,6 +186,11 @@ pub fn validate_local_links(root: &Path) -> Result<LinkValidationReport> {
 				}
                 let html_report = extract_html_references(&input)
                     .with_context(|| format!("failed to parse {}", file.display()))?;
+                for src in &html_report.scripts {
+                    if let Some(script) = resolve_local_reference(&root, &file, src) {
+                        scripts.entry(script).or_default().insert(file.clone());
+                    }
+                }
                 report.missing_image_sources.extend(
                     html_report
                         .missing_image_sources
@@ -187,32 +209,75 @@ pub fn validate_local_links(root: &Path) -> Result<LinkValidationReport> {
                 extract_css_url_references(&input)
             };
         let mut seen_in_file = HashSet::new();
-
         for href in references {
-            let Some(target) = resolve_local_reference(&root, &file, &href) else {
-                continue;
-            };
-            if !seen_in_file.insert((href.clone(), target.clone())) {
-                continue;
-            }
-            report.checked += 1;
-            if !target_exists_for_static_host(&target) {
-                report.missing.push(MissingLocalLink {
-                    source: file.clone(),
-                    href,
-                    target,
-                });
+            if let Some(target) = resolve_local_reference(&root, &file, &href)
+                && seen_in_file.insert(href.clone()) {
+                check_target(&mut report, &file, &href, target);
             }
         }
     }
-
+    validate_script_links(&root, scripts, &mut report)?;
     Ok(report)
+}
+
+/// A script's DOM URLs resolve against each loading document. At a subpath, a leading slash
+/// or a traversal above the output root escapes the project even if a namesake file exists.
+fn validate_script_links(
+	root: &Path, scripts: BTreeMap<PathBuf, BTreeSet<PathBuf>>, report: &mut LinkValidationReport,
+) -> Result<()> {
+	let canonical_root = root.canonicalize()?;
+	for (script, pages) in scripts {
+		if !script.is_file() || !script.canonicalize()?.starts_with(&canonical_root) {
+			continue;
+		}
+		let bytes = fs::read(&script)?;
+		let Ok(input) = crate::text_encoding::decode_text(&bytes, None, TextDocumentKind::JavaScript) else { continue };
+		let references = extract_javascript_string_references(&input);
+		let mut seen = HashSet::new();
+		let mut directories = HashSet::new();
+		let document_bases: Vec<&Path> = pages.iter().map(PathBuf::as_path)
+			.filter(|page| directories.insert(page.parent())).collect();
+		for reference in references {
+			let href = reference.value;
+			if href.starts_with("//") || should_skip_reference(&href) || Url::parse(&href).is_ok() {
+				continue;
+			}
+			if href.starts_with('/') {
+				report.checked += usize::from(report.escaping_script_links.insert((script.clone(), href)));
+				continue;
+			}
+			let script_base = [script.as_path()];
+			let bases = if reference.origin == ReferenceOrigin::ScriptRelative {
+				&script_base[..]
+			} else { &document_bases };
+			for page in bases {
+				if let Some(target) = resolve_local_reference(root, page, &href) {
+					if seen.insert((href.clone(), target.clone())) {
+						check_target(report, &script, &href, target);
+					}
+				} else if !strip_query_and_fragment(&href).is_empty() {
+					report.checked += usize::from(report.escaping_script_links.insert((script.clone(), href.clone())));
+				}
+			}
+		}
+	}
+	Ok(())
+}
+
+/// Records a resolved archive path without following an external URL.
+fn check_target(report: &mut LinkValidationReport, source: &Path, href: &str, target: PathBuf) {
+	report.checked += 1;
+	if !target_exists_for_static_host(&target) {
+		report.missing.push(MissingLocalLink { source: source.to_owned(), href: href.to_owned(), target });
+	}
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct HtmlReferenceReport {
     references: Vec<ExtractedReference>,
     missing_image_sources: Vec<String>,
+    /// Sources of executable script elements, for checking document-relative script URLs.
+    scripts: Vec<String>,
 }
 
 fn is_embedded_subresource_link(element: &lol_html::html_content::Element<'_, '_>) -> bool {
@@ -239,6 +304,7 @@ fn is_embedded_subresource_link(element: &lol_html::html_content::Element<'_, '_
 fn extract_html_references(input: &str) -> Result<HtmlReferenceReport> {
     let references = Rc::new(RefCell::new(Vec::new()));
     let missing_image_sources = Rc::new(RefCell::new(Vec::new()));
+    let scripts = RefCell::new(Vec::new());
     {
         let script_text_references = Rc::clone(&references);
         let style_attr_references = Rc::clone(&references);
@@ -250,8 +316,12 @@ fn extract_html_references(input: &str) -> Result<HtmlReferenceReport> {
             element_content_handlers: vec![
 				element!("script", {
 					let javascript_script = Rc::clone(&javascript_script);
+				let scripts = &scripts;
 					move |element| {
 						javascript_script.set(crate::javascript::is_javascript_element(element));
+					if javascript_script.get() && let Some(src) = decoded_attribute(element, "src") {
+						scripts.borrow_mut().push(src);
+					}
 						Ok(())
 					}
 				}),
@@ -447,6 +517,7 @@ fn extract_html_references(input: &str) -> Result<HtmlReferenceReport> {
         .map(RefCell::into_inner)?;
 
     Ok(HtmlReferenceReport {
+        scripts: scripts.into_inner(),
         references,
         missing_image_sources,
     })
@@ -512,7 +583,10 @@ fn parse_srcset_references(input: &str) -> Vec<String> {
 fn extract_javascript_string_references(input: &str) -> Vec<ExtractedReference> {
 	let mut references = Vec::new();
 	for literal in crate::javascript::strings(input) {
-		if !literal.is_concatenated && looks_like_javascript_url_reference(&literal.value) {
+		if literal.is_bare_specifier() { continue; }
+		if literal.base != crate::javascript::LiteralBase::Document {
+			references.push(ExtractedReference { value: literal.value, origin: ReferenceOrigin::ScriptRelative });
+		} else if !literal.is_concatenated && looks_like_javascript_url_reference(&literal.value) {
 			let origin = if looks_like_static_subresource_reference(&literal.value) {
 				ReferenceOrigin::EmbeddedSubresource
 			} else {
@@ -904,7 +978,13 @@ fn read_lossy(path: &Path) -> Result<String> {
 }
 
 fn is_candidate_file(path: &Path) -> bool {
-    is_html_file(path) || is_css_file(path)
+    is_html_file(path) || is_css_file(path) || is_script_file(path)
+}
+
+/// Identifies conventional external scripts, including ECMAScript modules.
+fn is_script_file(path: &Path) -> bool {
+	path.extension().and_then(|ext| ext.to_str())
+		.is_some_and(|ext| ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs"))
 }
 
 fn is_html_file(path: &Path) -> bool {

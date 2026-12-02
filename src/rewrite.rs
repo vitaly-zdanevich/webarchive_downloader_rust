@@ -234,8 +234,7 @@ impl<'a> RewriteContext<'a> {
         }
     }
 
-    /// Restricts rewriting to root-relative and absolute URLs, emitting site-root-relative
-    /// paths (`/...`) for standalone scripts shared across HTML pages at different depths.
+    /// Limits changes to absolute and origin-root URLs in legacy output whose source is unknown.
     pub(crate) fn with_root_relative_only(&self) -> Self {
         Self {
             current_original: self.current_original.clone(),
@@ -309,11 +308,7 @@ impl<'a> RewriteContext<'a> {
             return None;
         };
 
-        let mut rewritten = if self.root_relative_only {
-            format!("/{}", relative_link(Path::new("index.html"), &local_path))
-        } else {
-            relative_link(&self.current_local_path, &local_path)
-        };
+        let mut rewritten = relative_link(&self.current_local_path, &local_path);
         if let Some(fragment) = fragment {
             rewritten.push('#');
             rewritten.push_str(fragment);
@@ -630,6 +625,13 @@ pub fn rewrite_css(input: &str, context: &RewriteContext<'_>) -> String {
 /// Invalid or unparseable scripts are left byte-for-byte intact.
 pub fn rewrite_javascript(input: &str, context: &RewriteContext<'_>) -> String {
 	rewrite_javascript_string_urls(input, context)
+}
+
+/// Localizes DOM URLs against the loading page and module URLs against the script's own path.
+pub(crate) fn rewrite_standalone_javascript(
+	input: &str, literals: &[crate::javascript::StaticString], page: &RewriteContext<'_>, script: &RewriteContext<'_>,
+) -> String {
+	rewrite_javascript_with_bases(input, literals, page, script)
 }
 
 fn rewrite_css_references<R: ReferenceRewriter>(
@@ -1209,11 +1211,27 @@ fn extract_rollover_image_sources_from_javascript(
 
 /// Rewrites decoded literal values and escapes each edited value for its original delimiter.
 fn rewrite_javascript_string_urls<R: ReferenceRewriter>(input: &str, rewriter: &R) -> String {
+	rewrite_javascript_with_bases(input, &crate::javascript::strings(input), rewriter, rewriter)
+}
+
+/// Preserves module syntax and import-map keys while editing recognized URL literals.
+fn rewrite_javascript_with_bases<R: ReferenceRewriter>(
+	input: &str, literals: &[crate::javascript::StaticString], rewriter: &R, script: &R,
+) -> String {
+	use crate::javascript::LiteralBase;
 	let mut rewritten = String::with_capacity(input.len());
 	let mut cursor = 0;
-	for literal in crate::javascript::strings(input) {
+	for literal in literals {
+		if literal.is_bare_specifier() { continue; }
 		let value = literal.value.as_str();
-		let replacement = if !literal.is_concatenated && looks_like_javascript_url_reference(value) {
+		let replacement = if literal.base != LiteralBase::Document {
+			script.rewrite_reference(value, ReferenceKind::Resource).map(|UrlRewrite::Rewrite(path)| {
+				if literal.base == LiteralBase::ModuleSpecifier && !path.starts_with('/')
+					&& !path.starts_with("./") && !path.starts_with("../") && Url::parse(&path).is_err() {
+					format!("./{path}")
+				} else { path }
+			})
+		} else if !literal.is_concatenated && looks_like_javascript_url_reference(value) {
 			let kind = javascript_reference_kind(value);
 			rewriter
 				.rewrite_reference(value, kind)
@@ -2169,9 +2187,20 @@ mod tests {
         );
     }
 
+    /// Imported modules and explicit script-relative URLs stay beside the script at any loading depth.
+    #[test]
+    fn standalone_module_urls_use_the_script_directory() {
+        let paths = HashMap::new();
+        let script = RewriteContext::new("http://example.com/js/cart.mjs", "js/cart.mjs".into(), &paths).unwrap();
+        let page = RewriteContext::new("http://example.com/games/items/cart.htm", "games/items/cart.htm".into(), &paths).unwrap();
+        let input = "import '/js/dep.mjs'; export * from './dep.mjs'; import('vendor.js'); new URL('/img/x.gif', import.meta.url); location.href = '/general/basket.htm';";
+        let output = rewrite_standalone_javascript(input, &crate::javascript::strings(input), &page, &script);
+        assert_eq!(output, "import './dep.mjs'; export * from './dep.mjs'; import('vendor.js'); new URL('../img/x.gif', import.meta.url); location.href = '../../general/basket.htm';");
+    }
+
     /// Standalone JavaScript rewriting must localize static URL literals and embedded HTML
     /// fragments without corrupting bare path delimiters (`"/"`, `"./"`, `"/img/"`), and
-    /// multi-depth shared scripts must rewrite only root-relative/absolute URLs to `/...`.
+    /// legacy scripts can limit changes to origin-root and absolute URLs.
     #[test]
     fn rewrites_standalone_javascript_relative_and_root_relative_safely() {
         let mut known_paths = HashMap::new();
@@ -2228,11 +2257,11 @@ mod tests {
             "multi-depth shared scripts must leave bare relative paths untouched: {shared_out}"
         );
         assert!(
-            shared_out.contains(r#"var abs = "/photo.jpg";"#),
-            "multi-depth shared scripts must rewrite absolute URLs to site-root-relative: {shared_out}"
+            shared_out.contains(r#"var abs = "../photo.jpg";"#),
+            "absolute URLs must resolve relative to the supplied local context: {shared_out}"
         );
         assert!(
-            shared_out.contains(r#"document.write('<img src="/photo.jpg">');"#),
+            shared_out.contains(r#"document.write('<img src="../photo.jpg">');"#),
             "{shared_out}"
         );
     }

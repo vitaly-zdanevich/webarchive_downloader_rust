@@ -24,6 +24,14 @@ pub(crate) fn extract_related_references(
 	kind: TextDocumentKind,
 	include_external_assets: bool,
 ) -> Result<Vec<String>> {
+	extract_references_with_script_base(input, base_url, base_url, mapper, kind, include_external_assets)
+}
+
+/// Resolves module dependencies at their script while DOM navigation uses the loading document.
+pub(crate) fn extract_references_with_script_base(
+	input: &str, base_url: &Url, script_url: &Url, mapper: &SiteMapper,
+	kind: TextDocumentKind, include_external_assets: bool,
+) -> Result<Vec<String>> {
 	let effective_base = match kind {
 		TextDocumentKind::Html => {
 			extract_html_base_url(input, base_url).unwrap_or_else(|| base_url.clone())
@@ -39,7 +47,10 @@ pub(crate) fn extract_related_references(
 		if value.is_empty() || value.starts_with('#') {
 			continue;
 		}
-		let Ok(mut url) = effective_base.join(&unwrap_wayback_url(value)) else {
+		let base = if kind == TextDocumentKind::JavaScript && extracted.origin == ReferenceOrigin::ScriptRelative {
+			script_url
+		} else { &effective_base };
+		let Ok(mut url) = base.join(&unwrap_wayback_url(value)) else {
 			continue;
 		};
 		url.set_fragment(None);
@@ -57,7 +68,7 @@ pub(crate) fn extract_related_references(
 				references.push(url.to_string());
 			}
 		} else if include_external_assets
-			&& extracted.origin == ReferenceOrigin::EmbeddedSubresource
+			&& extracted.origin != ReferenceOrigin::Navigation
 			&& (base_is_related || kind == TextDocumentKind::Css)
 			&& is_eligible_external_subresource_url(&url)
 		{
