@@ -61,7 +61,8 @@ fn is_archive_noise_record_url_with_mimetype(original: &str, mimetype: &str) -> 
         return false;
     };
     let path = url.path().to_ascii_lowercase();
-    if path.starts_with("/cgi-sys/")
+    if path == "/robots.txt"
+        || path.starts_with("/cgi-sys/")
         || path.starts_with("/img-sys/")
         || path.starts_with("/sys_cpanel/")
     {
@@ -102,7 +103,8 @@ pub fn is_archive_noise_url_with_mimetype(original: &str, mimetype: &str) -> boo
         return false;
     };
     let path = url.path().to_ascii_lowercase();
-    if path.starts_with("/cgi-sys/")
+    if path == "/robots.txt"
+        || path.starts_with("/cgi-sys/")
         || path.starts_with("/img-sys/")
         || path.starts_with("/sys_cpanel/")
     {
@@ -450,5 +452,29 @@ mod tests {
         ] {
             assert!(!is_external_tracker_or_ad_host(legitimate), "{legitimate}");
         }
+    }
+
+    #[test]
+    fn skips_root_robots_txt_while_preserving_nested_paths() {
+        let text_record = |original: &str| CdxRecord {
+            timestamp: "20220314093435".to_owned(),
+            original: original.to_owned(),
+            mimetype: "text/plain".to_owned(),
+            status_code: 200,
+            digest: "ROBOTS".to_owned(),
+            length: Some(132),
+        };
+        for robots in [
+            "http://example.com/robots.txt",
+            "https://www.example.com/robots.txt",
+            "http://corporate.example.com:80/ROBOTS.TXT",
+            "http://example.com/robots.txt?v=1",
+        ] {
+            assert!(is_archive_noise_record(&text_record(robots)), "{robots}");
+            assert!(is_archive_noise_reference(robots), "{robots}");
+        }
+        let nested = "http://example.com/docs/robots.txt";
+        assert!(!is_archive_noise_record(&text_record(nested)));
+        assert!(!is_archive_noise_reference(nested));
     }
 }
