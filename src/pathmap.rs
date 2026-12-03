@@ -587,6 +587,7 @@ fn extension_for_mimetype(mimetype: &str) -> Option<&'static str> {
         "font/ttf" => Some("ttf"),
         "font/woff" => Some("woff"),
         "font/woff2" => Some("woff2"),
+        "image/avif" => Some("avif"),
         "image/gif" => Some("gif"),
         "image/jpeg" | "image/jpg" => Some("jpg"),
         "image/png" => Some("png"),

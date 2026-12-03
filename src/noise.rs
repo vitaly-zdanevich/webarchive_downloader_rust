@@ -163,6 +163,7 @@ fn static_mimetype_hint_from_url(original: &str) -> Option<&'static str> {
         "jpg" | "jpeg" | "jpe" => Some("image/jpeg"),
         "png" => Some("image/png"),
         "svg" => Some("image/svg+xml"),
+        "avif" => Some("image/avif"),
         "webp" => Some("image/webp"),
         "ico" => Some("image/x-icon"),
         "ttf" => Some("font/ttf"),

@@ -264,3 +264,131 @@ async fn exhausting_invalid_captures_fails_run_and_keeps_the_destination_empty()
         std::fs::read_to_string(output.path().join(".wayback-state/captures.jsonl")).unwrap();
     assert!(journal.contains("CDX SHA-1") && journal.contains(&sha1(b"wrong")));
 }
+
+/// Legacy ARC image captures whose historical CDX SHA-1 disagrees with the replay body
+/// must still be saved when no alternate date matches SHA-1, `x-archive-orig-content-length`
+/// matches the delivered byte count, and full image structure verification passes.
+/// An alternate date with a matching SHA-1 must still take precedence, and truncated images
+/// must still be rejected.
+#[tokio::test]
+async fn accepts_structurally_verified_legacy_image_fallback_after_exhausting_sha1_matches() {
+    let server = MockServer::start().await;
+    let output = tempfile::tempdir().unwrap();
+    let gif =
+        b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+    let jpeg: &[u8] = &[
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x06, b'J', b'F', b'I', b'F', 0xFF, 0xC0, 0x00, 0x0B, 0x08,
+        0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00,
+        0x00, 0x3F, 0x00, 0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD9,
+    ];
+    let gif_alt =
+        b"GIF89a\x01\0\x01\0\x80\0\0\xff\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+
+    // 1. Single capture with legacy CDX SHA-1 mismatch, exact origin length, valid JPEG -> accepted.
+    let single_url = "http://example.com/legacy.jpg";
+    let single_row = format!("{NEW} {single_url} image/jpeg 200 {} -\n", sha1(b"arc-header+body"));
+    Mock::given(path("/cdx/search/cdx"))
+        .and(query_param("url", single_url))
+        .and(query_param("matchType", "exact"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(&single_row))
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/web/{NEW}id_/{single_url}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/jpeg")
+                .insert_header("x-archive-orig-content-length", jpeg.len().to_string())
+                .set_body_bytes(jpeg.to_vec()),
+        )
+        .mount(&server)
+        .await;
+
+    // 2. Two captures: NEW has legacy mismatch + valid GIF, OLD has exact SHA-1 match -> OLD wins.
+    let preferred_url = "http://example.com/prefer-sha1.gif";
+    let preferred_cdx = format!(
+        "{NEW} {preferred_url} image/gif 200 {} -\n{OLD} {preferred_url} image/gif 200 {} -\n",
+        sha1(b"wrong-new-digest"),
+        sha1(gif_alt)
+    );
+    Mock::given(path("/cdx/search/cdx"))
+        .and(query_param("url", preferred_url))
+        .and(query_param("matchType", "exact"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(&preferred_cdx))
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/web/{NEW}id_/{preferred_url}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/gif")
+                .insert_header("x-archive-orig-content-length", gif.len().to_string())
+                .set_body_bytes(gif.to_vec()),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/web/{OLD}id_/{preferred_url}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/gif")
+                .insert_header("x-archive-orig-content-length", gif_alt.len().to_string())
+                .set_body_bytes(gif_alt.to_vec()),
+        )
+        .mount(&server)
+        .await;
+
+    let discovery = format!(
+        "{single_row}{NEW} {preferred_url} image/gif 200 {} -\n",
+        sha1(b"wrong-new-digest")
+    );
+    let result = download(&server, output.path(), discovery).await;
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(std::fs::read(output.path().join("legacy.jpg")).unwrap(), jpeg);
+    assert_eq!(
+        std::fs::read(output.path().join("prefer-sha1.gif")).unwrap(),
+        gif_alt
+    );
+    assert!(std::fs::read_dir(output.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".webarchive-")
+    }));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("accepted structurally verified image despite CDX SHA-1 mismatch"),
+        "{stderr}"
+    );
+    let journal =
+        std::fs::read_to_string(output.path().join(".wayback-state/captures.jsonl")).unwrap();
+    assert!(journal.contains("accepted structurally verified image"), "{journal}");
+
+    // 3. A truncated JPEG with matching origin length and wrong CDX SHA-1 must still fail.
+    let truncated_server = MockServer::start().await;
+    let truncated_output = tempfile::tempdir().unwrap();
+    let truncated = &jpeg[..jpeg.len() - 2];
+    let bad_url = "http://example.com/truncated.jpg";
+    let bad_row = format!("{NEW} {bad_url} image/jpeg 200 {} -\n", sha1(jpeg));
+    Mock::given(path("/cdx/search/cdx"))
+        .and(query_param("url", bad_url))
+        .and(query_param("matchType", "exact"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(&bad_row))
+        .mount(&truncated_server)
+        .await;
+    Mock::given(path(format!("/web/{NEW}id_/{bad_url}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/jpeg")
+                .insert_header("x-archive-orig-content-length", truncated.len().to_string())
+                .set_body_bytes(truncated.to_vec()),
+        )
+        .mount(&truncated_server)
+        .await;
+    let bad_result = download(&truncated_server, truncated_output.path(), bad_row).await;
+    assert_eq!(bad_result.status.code(), Some(1));
+    assert!(!truncated_output.path().join("truncated.jpg").exists());
+}

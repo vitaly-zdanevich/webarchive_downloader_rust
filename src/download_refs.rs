@@ -262,6 +262,7 @@ fn is_static_resource_extension(extension: &str) -> bool {
     matches!(
         extension.to_ascii_lowercase().as_str(),
         "atom"
+            | "avif"
             | "bmp"
             | "css"
             | "eot"

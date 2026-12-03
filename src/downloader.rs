@@ -37,7 +37,10 @@ use crate::link_validation::{
     repair_local_navigation_html, resolve_local_reference, validate_local_links,
 };
 use crate::recovery::{AliasEvent, CaptureEvent, RecoveryState, record_alias_event};
-use crate::integrity::{InvalidPayload, PayloadDigest, replay_length, require_comparable_digest, verify_file_structure, verify_length};
+use crate::integrity::{
+    InvalidPayload, PayloadDigest, replay_length, require_comparable_digest,
+    verify_complete_image, verify_file_structure, verify_length,
+};
 use crate::noise::{is_archive_noise_record, is_external_tracker_or_ad_host};
 use crate::pathmap::{
     SiteMapper, is_css_mimetype, is_html_mimetype, is_javascript_mimetype, normalize_lookup_url,
@@ -3013,6 +3016,7 @@ fn is_recoverable_static_asset(path: &Path) -> bool {
             | "wav"
             | "webm"
             | "webp"
+            | "avif"
             | "woff"
             | "woff2"
             | "xml"
@@ -3611,6 +3615,18 @@ enum LimitedDownloadOutcome {
     RejectedHtml,
 }
 
+struct VerifiedImageFallback {
+    record: CdxRecord,
+    temporary: tempfile::TempPath,
+    mismatch: InvalidPayload,
+    context: String,
+}
+
+enum StreamedOutcome {
+    Published(LimitedDownloadOutcome),
+    VerifiedImageDigestMismatch(VerifiedImageFallback),
+}
+
 /// Destination and size policy shared by primary downloads, linked resources and static recovery.
 struct StreamTarget<'a> {
     root: &'a Path,
@@ -3642,6 +3658,7 @@ async fn download_streamed_capture(
     let mut seen = HashSet::new();
     let mut switches = 0;
     let mut integrity_error = None;
+    let mut verified_image_fallback: Option<VerifiedImageFallback> = None;
     remember_snapshot_record(&mut seen, &current);
 
     loop {
@@ -3695,8 +3712,8 @@ async fn download_streamed_capture(
             Err(error) => Err(error),
         };
 
-        let reason = match &result {
-            Ok(LimitedDownloadOutcome::Downloaded) => {
+        let (reason, step_result): (String, Result<LimitedDownloadOutcome>) = match result {
+            Ok(StreamedOutcome::Published(LimitedDownloadOutcome::Downloaded)) => {
                 fallback.recovery.record(CaptureEvent {
                     record: current,
                     local_path: target.local_path.to_owned(),
@@ -3708,15 +3725,31 @@ async fn download_streamed_capture(
                 })?;
                 return Ok(LimitedDownloadOutcome::Downloaded);
             }
-            Ok(LimitedDownloadOutcome::RejectedHtml) => {
-                "returned HTML for a binary resource".to_owned()
+            Ok(StreamedOutcome::Published(LimitedDownloadOutcome::RejectedHtml)) => (
+                "returned HTML for a binary resource".to_owned(),
+                Ok(LimitedDownloadOutcome::RejectedHtml),
+            ),
+            Ok(StreamedOutcome::Published(LimitedDownloadOutcome::SizeLimitExceeded))
+                if integrity_error.is_some() =>
+            {
+                (
+                    "exceeded the linked-file size cap".to_owned(),
+                    Ok(LimitedDownloadOutcome::SizeLimitExceeded),
+                )
             }
-            Ok(LimitedDownloadOutcome::SizeLimitExceeded) if integrity_error.is_some() => {
-                "exceeded the linked-file size cap".to_owned()
+            Ok(StreamedOutcome::Published(outcome)) => return Ok(outcome),
+            Ok(StreamedOutcome::VerifiedImageDigestMismatch(candidate)) => {
+                let err = anyhow::Error::from(candidate.mismatch.clone())
+                    .context(candidate.context.clone());
+                let reason = alternate_capture_reason(&err)
+                    .unwrap_or_else(|| "failed capture verification".to_owned());
+                if verified_image_fallback.is_none() {
+                    verified_image_fallback = Some(candidate);
+                }
+                (reason, Err(err))
             }
-            Ok(outcome) => return Ok(*outcome),
-            Err(error) if is_retryable_snapshot_error(error) => {
-                if try_activate_ssh_for_snapshot_error(client, &current, error) {
+            Err(error) if is_retryable_snapshot_error(&error) => {
+                if try_activate_ssh_for_snapshot_error(client, &current, &error) {
                     attempt = 0;
                     suppressed = 0;
                     continue;
@@ -3731,7 +3764,7 @@ async fn download_streamed_capture(
                     &mut switches,
                     Some(target.max_bytes),
                     attempt,
-                    error,
+                    &error,
                     cancellation,
                 )
                 .await?
@@ -3746,16 +3779,16 @@ async fn download_streamed_capture(
                         &mut attempt,
                         started,
                         &mut suppressed,
-                        error,
+                        &error,
                         cancellation,
                     )
                     .await?;
                 }
                 continue;
             }
-            Err(error) => match alternate_capture_reason(error) {
-                Some(reason) => reason,
-                None => return result,
+            Err(error) => match alternate_capture_reason(&error) {
+                Some(reason) => (reason, Err(error)),
+                None => return Err(error),
             },
         };
         let switched = switch_to_alternate_snapshot(
@@ -3771,10 +3804,40 @@ async fn download_streamed_capture(
             cancellation,
         )
         .await;
-        if !after_integrity_failure(switched, integrity_error.as_ref().or(result.as_ref().err()))? {
-            return integrity_error.map_or(result, Err);
+        if !after_integrity_failure(switched, integrity_error.as_ref().or(step_result.as_ref().err()))? {
+            if !cancellation.is_cancelled()
+                && let Some(fallback_image) = verified_image_fallback.take()
+            {
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent).await?;
+                }
+                fallback_image
+                    .temporary
+                    .persist(&destination)
+                    .with_context(|| format!("failed to publish {}", destination.display()))?;
+                eprintln!(
+                    "warning: accepted structurally verified image despite CDX SHA-1 mismatch ({} at {}): {}",
+                    fallback_image.record.original,
+                    fallback_image.record.timestamp,
+                    fallback_image.mismatch
+                );
+                fallback.recovery.record(CaptureEvent {
+                    record: fallback_image.record,
+                    local_path: target.local_path.to_owned(),
+                    outcome: "downloaded".into(),
+                    script_content_type: None,
+                    page_scripts: None,
+                    references: Vec::new(),
+                    error: Some(format!(
+                        "accepted structurally verified image despite {}",
+                        fallback_image.mismatch
+                    )),
+                })?;
+                return Ok(LimitedDownloadOutcome::Downloaded);
+            }
+            return integrity_error.map_or(step_result, Err);
         }
-        if let Err(error) = result {
+        if let Err(error) = step_result {
             remember_integrity_failure(&mut integrity_error, error);
         }
         attempt = 0;
@@ -4537,22 +4600,20 @@ async fn stream_response_to_file(
     record: &CdxRecord,
     target: &StreamTarget<'_>,
     check_binary_body: bool,
-) -> Result<LimitedDownloadOutcome> {
-    if target.reject_html
-        && is_html_content_type_header(
-            response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-        )
-    {
-        return Ok(LimitedDownloadOutcome::RejectedHtml);
+) -> Result<StreamedOutcome> {
+    let response_content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    if target.reject_html && is_html_content_type_header(response_content_type.as_deref()) {
+        return Ok(StreamedOutcome::Published(LimitedDownloadOutcome::RejectedHtml));
     }
-    if response
-        .content_length()
-        .is_some_and(|length| length > target.max_bytes)
-    {
-        return Ok(LimitedDownloadOutcome::SizeLimitExceeded);
+    let response_content_length = response.content_length();
+    if response_content_length.is_some_and(|length| length > target.max_bytes) {
+        return Ok(StreamedOutcome::Published(
+            LimitedDownloadOutcome::SizeLimitExceeded,
+        ));
     }
 
     let parent = destination
@@ -4587,13 +4648,17 @@ async fn stream_response_to_file(
         let chunk = chunk.context("failed while reading archived bytes")?;
         written = written.saturating_add(chunk.len() as u64);
         if written > target.max_bytes {
-            return Ok(LimitedDownloadOutcome::SizeLimitExceeded);
+            return Ok(StreamedOutcome::Published(
+                LimitedDownloadOutcome::SizeLimitExceeded,
+            ));
         }
         if (target.reject_html || check_binary_body) && prefix.len() < 64 {
             prefix.extend_from_slice(&chunk[..chunk.len().min(64 - prefix.len())]);
             if looks_like_html_document_prefix(&prefix) {
                 return if target.reject_html {
-                    Ok(LimitedDownloadOutcome::RejectedHtml)
+                    Ok(StreamedOutcome::Published(
+                        LimitedDownloadOutcome::RejectedHtml,
+                    ))
                 } else {
                     Err(InvalidPayload::unexpected_html().into())
                 };
@@ -4606,13 +4671,36 @@ async fn stream_response_to_file(
     }
     verify_length(length, written)
         .with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
-    if let Some(digest) = digest {
-        digest
-            .verify()
-            .with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
-    }
     file.flush().await?;
     drop(file);
+    if let Some(digest) = digest
+        && let Err(mismatch) = digest.verify()
+    {
+        let context = format!("verifying {} at {}", record.original, record.timestamp);
+        let content_type_compatible = response_content_type.as_deref().is_none_or(|ct| {
+            let base = ct
+                .split_once(';')
+                .map_or(ct, |(base, _)| base)
+                .trim()
+                .to_ascii_lowercase();
+            base.starts_with("image/") || base == "application/octet-stream"
+        });
+        if length == Some(written)
+            && response_content_length.is_none_or(|cl| cl == written)
+            && content_type_compatible
+            && verify_complete_image(&temporary, &record.mimetype).await?
+        {
+            return Ok(StreamedOutcome::VerifiedImageDigestMismatch(
+                VerifiedImageFallback {
+                    record: record.clone(),
+                    temporary,
+                    mismatch,
+                    context,
+                },
+            ));
+        }
+        return Err(anyhow::Error::from(mismatch).context(context));
+    }
     verify_file_structure(&temporary, destination)
         .await
         .with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
@@ -4620,7 +4708,9 @@ async fn stream_response_to_file(
     temporary
         .persist(destination)
         .with_context(|| format!("failed to publish {}", destination.display()))?;
-    Ok(LimitedDownloadOutcome::Downloaded)
+    Ok(StreamedOutcome::Published(
+        LimitedDownloadOutcome::Downloaded,
+    ))
 }
 
 fn is_unlimited_extra_download_size(max_bytes: u64) -> bool {

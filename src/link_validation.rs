@@ -650,7 +650,8 @@ fn looks_like_static_subresource_reference(value: &str) -> bool {
 	};
 	matches!(
 		extension.to_ascii_lowercase().as_str(),
-		"bmp"
+		"avif"
+			| "bmp"
 			| "css"
 			| "eot"
 			| "gif"
@@ -743,6 +744,7 @@ fn is_common_reference_extension(extension: &str) -> bool {
     matches!(
         extension.to_ascii_lowercase().as_str(),
         "7z" | "avi"
+            | "avif"
             | "bmp"
             | "class"
             | "css"

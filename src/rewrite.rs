@@ -1351,6 +1351,7 @@ fn is_common_reference_extension(extension: &str) -> bool {
     matches!(
         extension.to_ascii_lowercase().as_str(),
         "7z" | "avi"
+            | "avif"
             | "bmp"
             | "class"
             | "css"
