@@ -255,6 +255,9 @@ async fn recovery_records(client: &WaybackClient, query: &CdxQuery, fallback: &F
 
 const MAX_ALTERNATE_CDX_CONNECTIVITY_FAILURES: usize = 3;
 const SNAPSHOT_ALTERNATE_CAPTURE_AFTER_ATTEMPTS: usize = 5;
+const MAX_NOT_FOUND_SNAPSHOT_RETRIES: usize = 5;
+const MAX_NOT_FOUND_SNAPSHOT_RETRY_DELAY_SECONDS: u64 = 30;
+const DEFERRED_NOT_FOUND_RETRY_MIN_ELAPSED: Duration = Duration::from_secs(60);
 const FIRST_VERBOSE_SNAPSHOT_RETRY_ATTEMPTS: usize = 5;
 const SNAPSHOT_RETRY_LOG_EVERY_ATTEMPTS: usize = 10;
 
@@ -343,10 +346,12 @@ pub async fn download_site(
     let mut documents_to_remap = Vec::new();
     let mut script_referrers: HashMap<String, Vec<(PathBuf, Url)>> = HashMap::new();
     let mut js_discovery_files: Vec<TrackedJsFile> = Vec::new();
+    let mut deferred_not_found_jobs: Vec<(DownloadJob, Instant)> = Vec::new();
 
     let primary_total = jobs.len();
     for (index, job) in jobs.into_iter().enumerate() {
         let local_path = job.local_path.clone();
+        let retry_job = job.clone();
         let result = download_one(
             &client,
             &mapper,
@@ -396,6 +401,9 @@ pub async fn download_site(
             Ok(DownloadStatus::Cancelled) => report.cancelled += 1,
             Err(error) if is_unavailable_snapshot_error(&error) => {
                 report.unavailable_snapshots += 1;
+                if unavailable_snapshot_error_status(&error) == Some(StatusCode::NOT_FOUND) {
+                    deferred_not_found_jobs.push((retry_job, Instant::now()));
+                }
                 eprintln!("snapshot unavailable: {error:#}");
             }
             Err(error) => {
@@ -408,6 +416,92 @@ pub async fn download_site(
             println!("primary progress: {}/{}; downloaded {}; skipped {}; failed {}; unavailable {}",
                 index + 1, primary_total, report.downloaded, report.skipped,
                 report.failed, report.unavailable_snapshots);
+        }
+    }
+
+    if !options.cancellation.is_cancelled() && !deferred_not_found_jobs.is_empty() {
+        let ready_deferred: Vec<DownloadJob> = deferred_not_found_jobs
+            .into_iter()
+            .filter_map(|(job, failed_at)| {
+                (failed_at.elapsed() >= DEFERRED_NOT_FOUND_RETRY_MIN_ELAPSED).then_some(job)
+            })
+            .collect();
+        if !ready_deferred.is_empty() {
+            println!(
+                "retrying {} primary snapshot(s) that earlier returned 404 Not Found",
+                ready_deferred.len()
+            );
+            for job in ready_deferred {
+                if options.cancellation.is_cancelled() {
+                    break;
+                }
+                let local_path = job.local_path.clone();
+                match download_one(
+                    &client,
+                    &mapper,
+                    &archive_root,
+                    &options,
+                    &fallback_options,
+                    &known_paths,
+                    job,
+                )
+                .await
+                {
+                    Ok(DownloadStatus::Downloaded {
+                        extra_download_refs: refs,
+                        retained_unusable,
+                        rewritten,
+                        script_referrers: page_scripts,
+                        js_file,
+                    }) => {
+                        report.unavailable_snapshots = report.unavailable_snapshots.saturating_sub(1);
+                        report.downloaded += 1;
+                        report.retained_unusable_captures += usize::from(retained_unusable);
+                        extra_download_refs.extend(refs);
+                        if let Some(kind) = rewritten {
+                            documents_to_remap.push((local_path.clone(), kind));
+                        }
+                        record_script_referrers(&mapper, &local_path, page_scripts, &mut script_referrers);
+                        if let Some(js_file) = js_file {
+                            js_discovery_files.push(js_file);
+                        }
+                    }
+                    Ok(DownloadStatus::Skipped {
+                        extra_download_refs: refs,
+                        remap_kind,
+                        script_referrers: page_scripts,
+                        js_file,
+                    }) => {
+                        report.unavailable_snapshots = report.unavailable_snapshots.saturating_sub(1);
+                        report.skipped += 1;
+                        extra_download_refs.extend(refs);
+                        if let Some(kind) = remap_kind {
+                            documents_to_remap.push((local_path.clone(), kind));
+                        }
+                        record_script_referrers(&mapper, &local_path, page_scripts, &mut script_referrers);
+                        if let Some(js_file) = js_file {
+                            js_discovery_files.push(js_file);
+                        }
+                    }
+                    Ok(DownloadStatus::SizeLimitExceeded | DownloadStatus::RejectedHtml) => {
+                        report.unavailable_snapshots = report.unavailable_snapshots.saturating_sub(1);
+                        report.skipped += 1;
+                    }
+                    Ok(DownloadStatus::Cancelled) => {
+                        report.unavailable_snapshots = report.unavailable_snapshots.saturating_sub(1);
+                        report.cancelled += 1;
+                    }
+                    Err(error) if is_unavailable_snapshot_error(&error) => {
+                        eprintln!("deferred snapshot retry still unavailable: {error:#}");
+                    }
+                    Err(error) => {
+                        report.unavailable_snapshots = report.unavailable_snapshots.saturating_sub(1);
+                        report.failed += 1;
+                        report.integrity_failures += usize::from(error.is::<InvalidPayload>());
+                        eprintln!("deferred snapshot retry failed: {error:#}");
+                    }
+                }
+            }
         }
     }
 
@@ -2326,7 +2420,7 @@ async fn create_missing_static_asset_aliases_from_alternate_pages(
 
             println!("{}", alternate_record.original);
             let bytes =
-                match fetch_record_bytes(client, archive_root, &alternate_record, cancellation)
+                match fetch_record_bytes(client, archive_root, &alternate_record, 0, cancellation)
                     .await
                 {
                     Ok(bytes) => bytes,
@@ -3276,6 +3370,7 @@ async fn fetch_archived_redirect_target(
 ) -> Result<Option<Url>> {
     let url = snapshot_url(archive_root, record)?;
     let mut attempt = 0usize;
+    let mut not_found_retries = 0usize;
     let started_at = Instant::now();
     let mut suppressed_retry_messages = 0usize;
 
@@ -3334,6 +3429,24 @@ async fn fetch_archived_redirect_target(
         {
             attempt = 0;
             suppressed_retry_messages = 0;
+            continue;
+        }
+        if should_retry_not_found_snapshot(
+            status,
+            not_found_retries,
+            MAX_NOT_FOUND_SNAPSHOT_RETRIES,
+        ) {
+            let headers = response.headers().clone();
+            retry_snapshot_after_not_found(
+                record,
+                &route,
+                &mut not_found_retries,
+                MAX_NOT_FOUND_SNAPSHOT_RETRIES,
+                started_at,
+                &headers,
+                cancellation,
+            )
+            .await?;
             continue;
         }
         if is_unavailable_snapshot_status(status) || !status.is_redirection() {
@@ -3442,16 +3555,26 @@ async fn fetch_record_bytes(
     client: &WaybackClient,
     archive_root: &Url,
     record: &CdxRecord,
+    max_not_found_retries: usize,
     cancellation: &CancellationFlag,
 ) -> Result<SnapshotBody> {
     let snapshot_url = snapshot_url(archive_root, record)?;
     let mut attempt = 0usize;
+    let mut not_found_retries = 0usize;
     let started_at = Instant::now();
     let mut suppressed_retry_messages = 0usize;
 
     loop {
         let route = client.active_route_label();
-        match fetch_snapshot_response_once(client, &snapshot_url, record).await {
+        match fetch_snapshot_response_once(
+            client,
+            &snapshot_url,
+            record,
+            not_found_retries,
+            max_not_found_retries,
+        )
+        .await
+        {
             Ok(SnapshotResponseAttempt::Ready { response, length }) => {
 				let content_type = response
 					.headers()
@@ -3517,6 +3640,18 @@ async fn fetch_record_bytes(
                 )
                 .await?;
             }
+            Ok(SnapshotResponseAttempt::RetryNotFound { headers }) => {
+                retry_snapshot_after_not_found(
+                    record,
+                    &route,
+                    &mut not_found_retries,
+                    max_not_found_retries,
+                    started_at,
+                    &headers,
+                    cancellation,
+                )
+                .await?;
+            }
             Ok(SnapshotResponseAttempt::SshFallbackStatus { status }) => {
                 if try_activate_ssh_for_snapshot_status(client, record, status, attempt) {
                     attempt = 0;
@@ -3563,8 +3698,22 @@ async fn fetch_record_bytes_with_alternate_capture(
     remember_snapshot_record(&mut seen_records, &current_record);
 
     loop {
+        let max_not_found_retries = if alternate_switches == 0 {
+            MAX_NOT_FOUND_SNAPSHOT_RETRIES
+        } else {
+            0
+        };
         let result = match require_comparable_digest(integrity_error.as_ref(), &current_record.digest) {
-            Ok(()) => fetch_record_bytes(client, archive_root, &current_record, cancellation).await,
+            Ok(()) => {
+                fetch_record_bytes(
+                    client,
+                    archive_root,
+                    &current_record,
+                    max_not_found_retries,
+                    cancellation,
+                )
+                .await
+            }
             Err(error) => Err(error.into()),
         };
         match result {
@@ -3600,6 +3749,9 @@ enum SnapshotResponseAttempt {
     Ready { response: Response, length: Option<u64> },
     RetryStatus {
         status: StatusCode,
+        headers: HeaderMap,
+    },
+    RetryNotFound {
         headers: HeaderMap,
     },
     SshFallbackStatus {
@@ -3653,6 +3805,7 @@ async fn download_streamed_capture(
     let mut current = record.clone();
     let mut url = snapshot_url(archive_root, &current)?;
     let mut attempt = 0;
+    let mut not_found_retries = 0;
     let mut started = Instant::now();
     let mut suppressed = 0;
     let mut seen = HashSet::new();
@@ -3663,11 +3816,25 @@ async fn download_streamed_capture(
 
     loop {
         let route = client.active_route_label();
+        let max_not_found_retries = if switches == 0 {
+            MAX_NOT_FOUND_SNAPSHOT_RETRIES
+        } else {
+            0
+        };
         let response = match require_comparable_digest(
             integrity_error.as_ref(),
             &current.digest,
         ) {
-            Ok(()) => fetch_snapshot_response_once(client, &url, &current).await,
+            Ok(()) => {
+                fetch_snapshot_response_once(
+                    client,
+                    &url,
+                    &current,
+                    not_found_retries,
+                    max_not_found_retries,
+                )
+                .await
+            }
             Err(error) => Err(error.into()),
         };
         let result = match response {
@@ -3699,6 +3866,19 @@ async fn download_streamed_capture(
                     )
                     .await?;
                 }
+                continue;
+            }
+            Ok(SnapshotResponseAttempt::RetryNotFound { headers }) => {
+                retry_snapshot_after_not_found(
+                    &current,
+                    &route,
+                    &mut not_found_retries,
+                    max_not_found_retries,
+                    started,
+                    &headers,
+                    cancellation,
+                )
+                .await?;
                 continue;
             }
             Ok(SnapshotResponseAttempt::SshFallbackStatus { status }) => {
@@ -3770,6 +3950,7 @@ async fn download_streamed_capture(
                 .await?
                 {
                     attempt = 0;
+                    not_found_retries = 0;
                     started = Instant::now();
                     suppressed = 0;
                 } else {
@@ -3841,6 +4022,7 @@ async fn download_streamed_capture(
             remember_integrity_failure(&mut integrity_error, error);
         }
         attempt = 0;
+        not_found_retries = 0;
         started = Instant::now();
         suppressed = 0;
     }
@@ -4028,6 +4210,8 @@ async fn fetch_snapshot_response_once(
     client: &WaybackClient,
     snapshot_url: &Url,
     record: &CdxRecord,
+    not_found_retries: usize,
+    max_not_found_retries: usize,
 ) -> Result<SnapshotResponseAttempt> {
     let response = client
         .get(snapshot_url.clone())
@@ -4039,6 +4223,11 @@ async fn fetch_snapshot_response_once(
     if is_retryable_snapshot_status(status) {
         return Ok(SnapshotResponseAttempt::RetryStatus {
             status,
+            headers: response.headers().clone(),
+        });
+    }
+    if should_retry_not_found_snapshot(status, not_found_retries, max_not_found_retries) {
+        return Ok(SnapshotResponseAttempt::RetryNotFound {
             headers: response.headers().clone(),
         });
     }
@@ -4092,6 +4281,28 @@ async fn retry_snapshot_after_status(
     sleep_before_snapshot_retry(record, delay, cancellation).await
 }
 
+async fn retry_snapshot_after_not_found(
+    record: &CdxRecord,
+    route: &str,
+    not_found_retries: &mut usize,
+    max_not_found_retries: usize,
+    started_at: Instant,
+    headers: &HeaderMap,
+    cancellation: &CancellationFlag,
+) -> Result<()> {
+    let retry_number = (*not_found_retries).saturating_add(1);
+    let delay = not_found_snapshot_retry_delay(headers, *not_found_retries);
+    eprintln!(
+        "Wayback snapshot for {} returned {} via {route} on retry {retry_number}/{max_not_found_retries} after {}; retrying in {}",
+        record.original,
+        StatusCode::NOT_FOUND,
+        format_snapshot_retry_elapsed(started_at.elapsed()),
+        format_retry_delay(delay)
+    );
+    *not_found_retries = retry_number;
+    sleep_before_snapshot_retry(record, delay, cancellation).await
+}
+
 async fn retry_snapshot_after_error(
     record: &CdxRecord,
     route: &str,
@@ -4141,6 +4352,15 @@ async fn sleep_before_snapshot_retry(
 
 fn is_retryable_snapshot_status(status: StatusCode) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// Wayback replay occasionally returns transient 404s for CDX-indexed captures when a storage node hiccups.
+fn should_retry_not_found_snapshot(
+    status: StatusCode,
+    not_found_retries: usize,
+    max_not_found_retries: usize,
+) -> bool {
+    status == StatusCode::NOT_FOUND && not_found_retries < max_not_found_retries
 }
 
 fn is_unavailable_snapshot_status(status: StatusCode) -> bool {
@@ -4291,6 +4511,19 @@ fn snapshot_retry_after_delay(headers: &HeaderMap, attempt: usize) -> Duration {
     Duration::from_secs(seconds)
 }
 
+fn not_found_snapshot_retry_delay(headers: &HeaderMap, retry_index: usize) -> Duration {
+    if let Some(seconds) = headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return Duration::from_secs(seconds.clamp(1, MAX_NOT_FOUND_SNAPSHOT_RETRY_DELAY_SECONDS));
+    }
+
+    let seconds = (1u64 << retry_index.min(10)).min(MAX_NOT_FOUND_SNAPSHOT_RETRY_DELAY_SECONDS);
+    Duration::from_secs(seconds)
+}
+
 fn should_log_snapshot_retry_attempt(attempt_number: usize) -> bool {
     attempt_number <= FIRST_VERBOSE_SNAPSHOT_RETRY_ATTEMPTS
         || attempt_number.is_multiple_of(SNAPSHOT_RETRY_LOG_EVERY_ATTEMPTS)
@@ -4433,7 +4666,7 @@ async fn find_usable_capture(
 
             println!("fallback capture {}: {}", candidate.timestamp, candidate.original);
             let bytes =
-                match fetch_record_bytes(client, archive_root, &candidate, cancellation).await {
+                match fetch_record_bytes(client, archive_root, &candidate, 0, cancellation).await {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         eprintln!(
@@ -5014,10 +5247,13 @@ mod tests {
 		Mock::given(path("/cdx/search/cdx")).and(query_param("url", original))
 			.respond_with(ResponseTemplate::new(200).set_body_string(format!("{timestamp} {alternate} text/html 200 PAGE 100\n")))
 			.expect(1).mount(&server).await;
-		for (query, status, body) in [("one", 404, "Missing"), ("two", 200, "<p>Preserved topic</p>")] {
+		for (query, status, body, expected_calls) in [
+			("one", 404, "Missing", (MAX_NOT_FOUND_SNAPSHOT_RETRIES + 1) as u64),
+			("two", 200, "<p>Preserved topic</p>", 1),
+		] {
 			Mock::given(path(format!("/web/{timestamp}id_/http://example.com/topic.php")))
 				.and(query_param("sid", query)).respond_with(ResponseTemplate::new(status).set_body_string(body))
-				.expect(1).mount(&server).await;
+				.expect(expected_calls).mount(&server).await;
 		}
 		let client = build_client("replay-test", Duration::from_secs(5), Vec::new()).unwrap();
 		let record = CdxRecord { timestamp: timestamp.into(), original: original.into(), mimetype: "text/html".into(), status_code: 200, digest: "PAGE".into(), length: None };
@@ -5150,6 +5386,195 @@ mod tests {
         assert_eq!(
             snapshot_retry_after_delay(&HeaderMap::new(), 100),
             Duration::from_secs(MAX_WAYBACK_RETRY_DELAY_SECONDS)
+        );
+    }
+
+    #[test]
+    fn retries_not_found_up_to_bounded_limit_with_capped_backoff() {
+        for retry in 0..MAX_NOT_FOUND_SNAPSHOT_RETRIES {
+            assert!(should_retry_not_found_snapshot(
+                StatusCode::NOT_FOUND,
+                retry,
+                MAX_NOT_FOUND_SNAPSHOT_RETRIES
+            ));
+        }
+        assert!(!should_retry_not_found_snapshot(
+            StatusCode::NOT_FOUND,
+            MAX_NOT_FOUND_SNAPSHOT_RETRIES,
+            MAX_NOT_FOUND_SNAPSHOT_RETRIES
+        ));
+        assert!(!should_retry_not_found_snapshot(
+            StatusCode::NOT_FOUND,
+            0,
+            0
+        ));
+        assert!(!should_retry_not_found_snapshot(
+            StatusCode::GONE,
+            0,
+            MAX_NOT_FOUND_SNAPSHOT_RETRIES
+        ));
+        assert!(!should_retry_not_found_snapshot(
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            0,
+            MAX_NOT_FOUND_SNAPSHOT_RETRIES
+        ));
+
+        let empty = HeaderMap::new();
+        assert_eq!(not_found_snapshot_retry_delay(&empty, 0), Duration::from_secs(1));
+        assert_eq!(not_found_snapshot_retry_delay(&empty, 1), Duration::from_secs(2));
+        assert_eq!(not_found_snapshot_retry_delay(&empty, 2), Duration::from_secs(4));
+        assert_eq!(not_found_snapshot_retry_delay(&empty, 3), Duration::from_secs(8));
+        assert_eq!(not_found_snapshot_retry_delay(&empty, 4), Duration::from_secs(16));
+        assert_eq!(
+            not_found_snapshot_retry_delay(&empty, 5),
+            Duration::from_secs(MAX_NOT_FOUND_SNAPSHOT_RETRY_DELAY_SECONDS)
+        );
+
+        let mut retry_after = HeaderMap::new();
+        retry_after.insert(RETRY_AFTER, HeaderValue::from_static("999"));
+        assert_eq!(
+            not_found_snapshot_retry_delay(&retry_after, 0),
+            Duration::from_secs(MAX_NOT_FOUND_SNAPSHOT_RETRY_DELAY_SECONDS)
+        );
+    }
+
+    #[tokio::test]
+    async fn recovers_text_and_streamed_snapshots_after_transient_404_without_downgrading() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct TransientNotFound {
+            attempts: Arc<AtomicUsize>,
+            fail_count: usize,
+            body: Vec<u8>,
+            content_type: &'static str,
+        }
+
+        impl Respond for TransientNotFound {
+            fn respond(&self, _request: &Request) -> ResponseTemplate {
+                if self.attempts.fetch_add(1, Ordering::SeqCst) < self.fail_count {
+                    ResponseTemplate::new(404).set_body_string("transient backend 404")
+                } else {
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", self.content_type)
+                        .set_body_bytes(self.body.clone())
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        let root = Url::parse(&server.uri()).unwrap();
+        let client = build_client("transient-404-test", Duration::from_secs(5), Vec::new()).unwrap();
+        let fallback = FallbackOptions {
+            from: None,
+            to: None,
+            strategy: SnapshotStrategy::Latest,
+            recovery: Arc::new(RecoveryState::default()),
+            originals_by_path: HashMap::new(),
+            candidates_by_path: HashMap::new(),
+        };
+
+        // 1. Buffered text capture: 3 transient 404s -> succeeds on attempt 4 without CDX fallback.
+        let page_url = "http://example.com/forum.html";
+        Mock::given(path("/web/20061125032536id_/http://example.com/forum.html"))
+            .respond_with(TransientNotFound {
+                attempts: Arc::new(AtomicUsize::new(0)),
+                fail_count: 3,
+                body: b"<p>latest forum post</p>".to_vec(),
+                content_type: "text/html",
+            })
+            .expect(4)
+            .mount(&server)
+            .await;
+        let text_record = CdxRecord {
+            timestamp: "20061125032536".into(),
+            original: page_url.into(),
+            mimetype: "text/html".into(),
+            status_code: 200,
+            digest: "-".into(),
+            length: None,
+        };
+        let (saved_record, body) = fetch_record_bytes_with_alternate_capture(
+            &client,
+            &root,
+            &fallback,
+            &text_record,
+            &CancellationFlag::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved_record.timestamp, "20061125032536");
+        assert_eq!(body.bytes, b"<p>latest forum post</p>");
+
+        // 2. Streamed binary capture: 3 transient 404s -> succeeds on attempt 4 without CDX fallback.
+        let img_bytes = b"GIF89a\x01\x00\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec();
+        Mock::given(path("/web/20011023150305id_/http://example.com/photo.gif"))
+            .respond_with(TransientNotFound {
+                attempts: Arc::new(AtomicUsize::new(0)),
+                fail_count: 3,
+                body: img_bytes.clone(),
+                content_type: "image/gif",
+            })
+            .expect(4)
+            .mount(&server)
+            .await;
+        let output = tempfile::tempdir().unwrap();
+        let img_record = CdxRecord {
+            timestamp: "20011023150305".into(),
+            original: "http://example.com/photo.gif".into(),
+            mimetype: "image/gif".into(),
+            status_code: 200,
+            digest: "-".into(),
+            length: None,
+        };
+        let outcome = download_streamed_capture(
+            &client,
+            &root,
+            &img_record,
+            StreamTarget {
+                root: output.path(),
+                local_path: Path::new("photo.gif"),
+                max_bytes: u64::MAX,
+                reject_html: false,
+            },
+            &fallback,
+            &CancellationFlag::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, LimitedDownloadOutcome::Downloaded);
+        assert_eq!(std::fs::read(output.path().join("photo.gif")).unwrap(), img_bytes);
+
+        // 3. Permanent 410 Gone must NOT be retried.
+        Mock::given(path("/web/20011023150305id_/http://example.com/gone.html"))
+            .respond_with(ResponseTemplate::new(410))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let gone_record = CdxRecord {
+            timestamp: "20011023150305".into(),
+            original: "http://example.com/gone.html".into(),
+            mimetype: "text/html".into(),
+            status_code: 200,
+            digest: "-".into(),
+            length: None,
+        };
+        let gone_err = match fetch_record_bytes(
+            &client,
+            &root,
+            &gone_record,
+            MAX_NOT_FOUND_SNAPSHOT_RETRIES,
+            &CancellationFlag::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("expected 410 Gone to fail without retries"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            unavailable_snapshot_error_status(&gone_err),
+            Some(StatusCode::GONE)
         );
     }
 

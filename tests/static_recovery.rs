@@ -69,7 +69,7 @@ async fn check_completion(repair: bool, strict: bool) {
 			"/web/{TIMESTAMP}id_/http://{HOST}/shared/{name}"
 		)))
 		.respond_with(ResponseTemplate::new(status).set_body_string("GIF89a"))
-		.expect(1)
+		.expect(if status == 404 { 6 } else { 1 })
 		.mount(&server)
 		.await;
 	}
@@ -170,7 +170,7 @@ async fn static_recovery_propagates_failed_alternate_lookup() {
 		"/web/{TIMESTAMP}id_/http://{HOST}/shared/{name}"
 	)))
 	.respond_with(ResponseTemplate::new(404))
-	.expect(1)
+	.expect(6)
 	.mount(&server)
 	.await;
 	let result = run_cli(&server, output.path(), &["--repair-output"]).await;
@@ -213,7 +213,7 @@ async fn repair_completes_after_unavailable_static_alias_source() {
 			"/web/{TIMESTAMP}id_/http://{HOST}/shared/{name}"
 		)))
 		.respond_with(ResponseTemplate::new(404))
-		.expect(1)
+		.expect(6)
 		.mount(&server)
 		.await;
 	}

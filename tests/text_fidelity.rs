@@ -260,7 +260,7 @@ async fn alternate_capture_keeps_its_transport_charset() {
 		.respond_with(
 			ResponseTemplate::new(404).insert_header("content-type", "text/html; charset=UTF-8"),
 		)
-		.expect(1)
+		.expect(6)
 		.mount(&server)
 		.await;
 	Mock::given(path("/web/20010101000000id_/http://example.com/page.html"))
