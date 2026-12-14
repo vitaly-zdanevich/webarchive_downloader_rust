@@ -36,7 +36,7 @@ This is an early but working Rust CLI. It:
 - handles Ctrl-C by stopping new downloads and reporting the partial output
 - reports the output folder size and 10 biggest files at the end
 - prints elapsed runtime followed by the finish date and time in the machine's local timezone
-- falls back to older captures when the latest HTML capture is only a soft redirect
+- tries alternate captures for recognized HTML redirects, verification screens, and server error pages, including ones served with HTTP 200
 - skips duplicate session-only URLs and hosting placeholder captures by default
 - streams binary files to disk
 - verifies newly fetched replay bytes against Wayback's indexed SHA-1 when available and retries other captures on a mismatch
@@ -409,10 +409,11 @@ in otherwise usable pages. Preserve the current output and use a new output
 directory when testing a fresh download with these fixes. The downloader still
 keeps one selected version per URL, not a historical timeline.
 
-If the latest HTML capture is only a meta-refresh or JavaScript redirect, the
-downloader tries older exact captures for that URL. During that fallback it also
-skips captures that no longer look like the requested site, for example a reused
-domain whose page does not mention the original site name.
+If the latest HTML capture is a redirect, a recognized verification screen, or
+an empty nginx 502 retry page, the downloader tries other captures of that URL
+within the requested date range. When a domain changed hands, use `--to` with
+the last date you want to preserve. A later owner's working homepage can still
+mention the same domain and pass the content checks.
 
 If a selected replay returns 404, 410, or 451 even though CDX listed it as a
 successful capture, the downloader tries alternate captures of the same URL.

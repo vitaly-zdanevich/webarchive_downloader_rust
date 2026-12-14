@@ -316,6 +316,40 @@ async fn resume_preserves_local_edits_unavailable_images_and_unchanged_files() {
 	assert_eq!(std::fs::read_to_string(&saved).unwrap(), expected);
 }
 
+/// A fresh download retries HTTP-200 placeholders and records the timestamp it actually publishes.
+#[tokio::test]
+async fn fresh_download_recovers_verification_page_and_reports_unrecoverable_gateway() {
+	let server = MockServer::start().await;
+	let output = tempfile::tempdir().unwrap();
+	let home = "http://example.com/";
+	let gallery = "http://example.com/gallery.html";
+	let newest = "20220526000000";
+	let middle = "20220525000000";
+	let oldest = "20220524000000";
+	let verification = "<html><head><title>One moment, please...</title></head><body><h1>Please wait while your request is being verified...</h1></body></html>";
+	let gateway = "<html><head><meta http-equiv='refresh' content='5'><!-- nginx: 502 - bad gateway --></head><body/></html>";
+	let article = "<html><head><title>Example cultural archive</title></head><body>Example.com photo exhibition</body></html>";
+	let home_record = format!("{newest} {home} text/html 200 VERIFY 100\n");
+	let gallery_record = format!("{middle} {gallery} text/html 200 GATEWAY 100\n");
+	mock_cdx(&server, "example.com", "host", &format!("{home_record}{gallery_record}")).await;
+	mock_cdx(&server, home, "exact", &format!("{home_record}{middle} {home} text/html 200 GATEWAY 100\n{oldest} {home} text/html 200 ARTICLE 100\n")).await;
+	mock_cdx(&server, gallery, "exact", &gallery_record).await;
+	mock_capture(&server, newest, home, 200, verification).await;
+	mock_capture(&server, middle, home, 200, gateway).await;
+	mock_capture(&server, oldest, home, 200, article).await;
+	mock_capture(&server, middle, gallery, 200, gateway).await;
+
+	let report = crawl_example_host(&server, options(output.path(), None)).await;
+	let saved = std::fs::read_to_string(output.path().join("index.html")).unwrap();
+	assert!(saved.contains(article) && saved.contains(&format!("/web/{oldest}/{home}")), "{saved}");
+	assert_eq!(report.retained_unusable_captures, 1);
+	assert_eq!(report.unusable_html_files, 1);
+	let events = std::fs::read_to_string(output.path().join(".wayback-state/captures.jsonl")).unwrap();
+	let events: Vec<serde_json::Value> = events.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+	assert!(events.iter().any(|e| e["record"]["original"] == home && e["record"]["timestamp"] == oldest && e["outcome"] == "downloaded"));
+	assert!(events.iter().any(|e| e["record"]["original"] == gallery && e["record"]["timestamp"] == middle && e["outcome"] == "unusable"));
+}
+
 /// Explicit overwrite must not replace useful content with a recognized error page.
 #[tokio::test]
 async fn overwrite_keeps_good_content_when_only_error_capture_remains() {

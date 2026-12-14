@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
-use lol_html::{HtmlRewriter, Settings, element, text};
+use lol_html::html_content::TextType;
+use lol_html::{HtmlRewriter, Settings, comments, element, text};
 
 /// Detects redirects and structured error pages without rejecting quoted discussion text.
 pub fn is_unusable_html_capture(input: &str) -> bool {
@@ -7,7 +8,7 @@ pub fn is_unusable_html_capture(input: &str) -> bool {
 	if discussion {
 		return false;
 	}
-	forum_error || is_soft_redirect_html(input) || is_access_denied_placeholder_html(input)
+	forum_error || is_soft_redirect_html(input) || is_server_placeholder_html(input)
 }
 
 /// Marker placed on static HTML redirect stubs generated from verified archived 3xx captures.
@@ -72,7 +73,8 @@ fn has_soft_redirect_marker(input: &str) -> bool {
     has_meta_refresh || has_script_redirect
 }
 
-fn is_access_denied_placeholder_html(input: &str) -> bool {
+/// Checks access-denied responses and HTTP-200 verification or gateway templates.
+fn is_server_placeholder_html(input: &str) -> bool {
     let lower = input.to_ascii_lowercase();
     let short_access_denied = visible_text_len(input) <= 768
         && [
@@ -92,6 +94,68 @@ fn is_access_denied_placeholder_html(input: &str) -> bool {
         || (login_wall
             && lower.contains("<form")
             && (lower.contains("name=\"login\"") || lower.contains("id=\"login\"")))
+        || ((lower.contains("verified") || lower.contains("nginx:"))
+            && is_verification_or_gateway_page(input))
+}
+
+/// Matches the verification prompt in visible text or an explicitly empty nginx retry page.
+fn is_verification_or_gateway_page(input: &str) -> bool {
+	let mut title = String::new();
+	let mut body = String::new();
+	let mut saw_body = false;
+	let mut body_has_elements = false;
+	let mut gateway_comment = false;
+	let mut timed_reload = false;
+	let settings = Settings {
+		element_content_handlers: vec![
+			text!("head title", |chunk| {
+				title.push_str(chunk.as_str());
+				Ok(())
+			}),
+			text!("body", |chunk| {
+				if !matches!(chunk.text_type(), TextType::RawText | TextType::ScriptData) {
+					body.push_str(chunk.as_str());
+					if chunk.last_in_text_node() { body.push(' '); }
+				}
+				Ok(())
+			}),
+			element!("body", |_| { saw_body = true; Ok(()) }),
+			element!("body *", |_| { body_has_elements = true; Ok(()) }),
+			comments!("head", |comment| {
+				gateway_comment |= comment.text().trim().eq_ignore_ascii_case("nginx: 502 - bad gateway");
+				Ok(())
+			}),
+			element!("head meta[http-equiv][content]", |meta| {
+				timed_reload |= meta.get_attribute("http-equiv").is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh"))
+					&& meta.get_attribute("content").is_some_and(|v| {
+						let delay = v.trim();
+						!delay.is_empty() && delay.bytes().all(|b| b.is_ascii_digit())
+					});
+				Ok(())
+			}),
+		],
+		..Settings::default()
+	};
+	let mut parser = HtmlRewriter::new(settings, |_: &[u8]| {});
+	if parser.write(input.as_bytes()).and_then(|_| parser.end()).is_err() {
+		return false;
+	}
+	if gateway_comment && timed_reload && saw_body && !body_has_elements
+		&& title.trim().is_empty() && body.trim().is_empty() {
+		return true;
+	}
+	if normalized_prompt_text(&title) != "one moment, please" {
+		return false;
+	}
+	let body = normalized_prompt_text(&body);
+	// Some versions label the SVG spinner "Loader" ahead of the prompt.
+	body.strip_prefix("loader ").unwrap_or(&body) == "please wait while your request is being verified"
+}
+
+/// Normalizes spacing, HTML entities and terminal ellipses for exact prompt comparisons.
+fn normalized_prompt_text(text: &str) -> String {
+	html_escape::decode_html_entities(text).split_whitespace().collect::<Vec<_>>()
+		.join(" ").trim_end_matches(['.', '…']).to_ascii_lowercase()
 }
 
 fn visible_text_len(input: &str) -> usize {
@@ -113,6 +177,51 @@ fn visible_text_len(input: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+	/// Both verification layouts can include far more script and style text than visible text.
+	#[test]
+	fn recognizes_http_200_verification_pages() {
+		for widget in [
+			"<svg><title>Loader</title></svg><div>Please wait while your request is being verified...</div>",
+			"<h1>Please wait while your request is being verified&hellip;</h1><form hidden><input type='hidden'></form>",
+		] {
+			let html = format!("<html><head><title>One moment, please...</title><style>{}</style></head><body>{widget}<script>{}</script></body></html>",
+				"body {{ color: blue; }}".repeat(100), "let x = 'verification';".repeat(100));
+			assert!(is_unusable_html_capture(&html));
+		}
+	}
+
+	/// Only an empty response with an actual server comment and a reload directive is a gateway stub.
+	#[test]
+	fn recognizes_empty_http_200_gateway_response() {
+		let head = "<meta http-equiv='Refresh' content='5'><!-- nginx: 502 - bad gateway -->";
+		assert!(is_unusable_html_capture(&format!("<html><head>{head}</head><body/></html>")));
+		for content in [
+			"<p>Photo exhibition</p>", "<img src='photo.jpg'>", "<script src='gallery.js'></script>",
+		] {
+			assert!(!is_unusable_html_capture(&format!("<html><head>{head}</head><body>{content}</body></html>")));
+		}
+		for head in [
+			"<meta http-equiv='refresh' content='5'>",
+			"<!-- nginx: 502 - bad gateway -->",
+			"<meta http-equiv='refresh' content='5'><script>const sample = '<!-- nginx: 502 - bad gateway -->';</script>",
+		] {
+			assert!(!is_unusable_html_capture(&format!("<html><head>{head}</head><body></body></html>")));
+		}
+	}
+
+	/// Articles can discuss verification or share a title with the interstitial.
+	#[test]
+	fn retains_real_pages_that_mention_verification() {
+		let prompt = "Please wait while your request is being verified...";
+		for (title, body) in [
+			("How verification works", prompt.to_owned()),
+			("One moment, please...", format!("<article>{prompt} Here is the full interview.</article>")),
+			("One moment, please...", format!("<script>const prompt = '{prompt}';</script><p>Album</p>")),
+		] {
+			assert!(!is_unusable_html_capture(&format!("<html><head><title>{title}</title></head><body>{body}</body></html>")));
+		}
+	}
 
 	/// Full phpBB templates must not hide missing-content messages behind CSS/navigation.
 	#[test]
