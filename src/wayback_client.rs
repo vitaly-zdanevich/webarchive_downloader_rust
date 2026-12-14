@@ -20,26 +20,27 @@ pub struct WaybackClient {
 }
 
 #[derive(Clone)]
-struct ClientPair {
+struct RouteClients {
     standard: Client,
+    replay: Client,
     no_redirect: Client,
 }
 
 struct WaybackClientInner {
-    direct: ClientPair,
+    direct: RouteClients,
     active: Mutex<ActiveWaybackClient>,
     ssh_fallbacks: Vec<SshFallback>,
 }
 
 enum ActiveWaybackClient {
     Direct,
-    Ssh { index: usize, clients: ClientPair },
+    Ssh { index: usize, clients: RouteClients },
 }
 
 impl WaybackClient {
     /// Builds a direct client and lazily configured SSH fallback routes.
     pub fn new(user_agent: &str, timeout: Duration, ssh_destinations: Vec<String>) -> Result<Self> {
-        let direct = build_client_pair(user_agent, timeout, None)?;
+        let direct = build_route_clients(user_agent, timeout, None)?;
         let ssh_fallbacks = ssh_destinations
             .into_iter()
             .map(|destination| SshFallback::new(destination, user_agent.to_owned(), timeout))
@@ -57,6 +58,12 @@ impl WaybackClient {
     /// Creates a GET request through the currently active route.
     pub fn get(&self, url: Url) -> RequestBuilder {
         self.active_clients().standard.get(url)
+    }
+
+    /// Reads the identity replay without decoding away the bytes indexed by CDX.
+    pub(crate) fn get_replay(&self, url: Url) -> RequestBuilder {
+        self.active_clients().replay.get(url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
     }
 
     /// Creates a GET request that does not auto-follow HTTP 3xx redirects, for inspecting
@@ -175,7 +182,7 @@ impl WaybackClient {
         self.inner.ssh_fallbacks[index].retry_remaining_at(Instant::now())
     }
 
-    fn active_clients(&self) -> ClientPair {
+    fn active_clients(&self) -> RouteClients {
         match &*lock_unpoisoned(&self.inner.active) {
             ActiveWaybackClient::Direct => self.inner.direct.clone(),
             ActiveWaybackClient::Ssh { clients, .. } => clients.clone(),
@@ -191,7 +198,7 @@ struct SshFallback {
 }
 
 struct SshFallbackState {
-    clients: Option<ClientPair>,
+    clients: Option<RouteClients>,
     tunnel: Option<SshTunnel>,
     retry_at: Option<Instant>,
     consecutive_failures: usize,
@@ -224,7 +231,7 @@ impl SshFallback {
         &self.destination
     }
 
-    fn clients(&self) -> Result<Option<ClientPair>> {
+    fn clients(&self) -> Result<Option<RouteClients>> {
         let mut state = lock_unpoisoned(&self.state);
         if state.retry_remaining_at(Instant::now()).is_some() {
             return Ok(None);
@@ -266,10 +273,10 @@ impl SshFallback {
         lock_unpoisoned(&self.state).retry_at = Some(Instant::now());
     }
 
-    fn start_clients(&self) -> Result<(SshTunnel, ClientPair)> {
+    fn start_clients(&self) -> Result<(SshTunnel, RouteClients)> {
         let tunnel = SshTunnel::start(&self.destination)?;
         let proxy_url = format!("socks5h://{}", tunnel.local_addr());
-        let clients = build_client_pair(&self.user_agent, self.timeout, Some(&proxy_url))?;
+        let clients = build_route_clients(&self.user_agent, self.timeout, Some(&proxy_url))?;
         Ok((tunnel, clients))
     }
 }
@@ -382,44 +389,24 @@ fn wait_for_ssh_tunnel(child: &mut Child, local_addr: SocketAddr, timeout: Durat
     }
 }
 
-fn build_client_pair(
+fn build_route_clients(
     user_agent: &str,
     timeout: Duration,
     proxy_url: Option<&str>,
-) -> Result<ClientPair> {
-    let standard = build_reqwest_client(
-        user_agent,
-        timeout,
-        proxy_url,
-        reqwest::redirect::Policy::limited(10),
-    )?;
-    let no_redirect = build_reqwest_client(
-        user_agent,
-        timeout,
-        proxy_url,
-        reqwest::redirect::Policy::none(),
-    )?;
-    Ok(ClientPair {
-        standard,
-        no_redirect,
+) -> Result<RouteClients> {
+    let build = |mut builder: reqwest::ClientBuilder| -> Result<Client> {
+        if let Some(proxy_url) = proxy_url {
+            let proxy = Proxy::all(proxy_url).context("failed to configure SSH SOCKS proxy")?;
+            builder = builder.proxy(proxy);
+        }
+        builder.user_agent(user_agent).timeout(timeout).build().context("failed to build HTTP client")
+    };
+    let following_redirects = || Client::builder().redirect(reqwest::redirect::Policy::limited(10));
+    Ok(RouteClients {
+        standard: build(following_redirects())?,
+        replay: build(following_redirects().no_gzip().no_brotli().no_deflate().no_zstd())?,
+        no_redirect: build(Client::builder().redirect(reqwest::redirect::Policy::none()))?,
     })
-}
-
-fn build_reqwest_client(
-    user_agent: &str,
-    timeout: Duration,
-    proxy_url: Option<&str>,
-    redirect: reqwest::redirect::Policy,
-) -> Result<Client> {
-    let mut builder = Client::builder()
-        .user_agent(user_agent)
-        .timeout(timeout)
-        .redirect(redirect);
-    if let Some(proxy_url) = proxy_url {
-        let proxy = Proxy::all(proxy_url).context("failed to configure SSH SOCKS proxy")?;
-        builder = builder.proxy(proxy);
-    }
-    builder.build().context("failed to build HTTP client")
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -473,7 +460,7 @@ mod tests {
 
     #[test]
     fn active_ssh_failure_temporarily_cools_fallback() {
-        let direct = build_client_pair(
+        let direct = build_route_clients(
             crate::DEFAULT_USER_AGENT,
             Duration::from_secs(1),
             None,

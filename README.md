@@ -106,7 +106,11 @@ Each fresh transfer checks the SHA-1 recorded for that capture in the CDX index,
 when present. The check covers binary files and the original bytes of pages,
 stylesheets, and scripts before rewriting. Large files are hashed as they stream
 to disk. When the archived HTTP headers give a comparable original body length,
-the downloader also checks the byte count. The CDX length describes the archive
+the downloader also checks the byte count. For gzip, Brotli and HTTP deflate
+replays, the downloader checks both the encoded and decoded bytes. The digest
+and comparable origin length must agree on the same representation. The
+published file contains the decoded bytes that a static host can serve.
+The CDX length describes the archive
 record and can differ from the download size. [Internet Archive CDX writer](https://github.com/internetarchive/CDX-Writer/blob/master/cdx_writer.py)
 
 For an `.exe`, the downloader checks the DOS header and declared image length.
@@ -282,7 +286,7 @@ Useful options:
 --max-extra-download-size-mib N
 --timeout-seconds N
 --ssh USER@HOST  (repeatable)
---user-agent "webarchive-downloader-rust/0.5.2 your-email@example.com"
+--user-agent "webarchive-downloader-rust/0.5.3 your-email@example.com"
 ```
 
 ## GitHub Pages

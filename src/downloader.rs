@@ -1,3 +1,4 @@
+mod replay_body;
 mod scripts;
 
 use std::borrow::Cow;
@@ -10,7 +11,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
+use replay_body::ReplayBody;
 use reqwest::{
     Response, StatusCode,
     header::{HeaderMap, RETRY_AFTER},
@@ -38,8 +40,8 @@ use crate::link_validation::{
 };
 use crate::recovery::{AliasEvent, CaptureEvent, RecoveryState, record_alias_event};
 use crate::integrity::{
-    InvalidPayload, PayloadDigest, replay_length, require_comparable_digest,
-    verify_complete_image, verify_file_structure, verify_length,
+    InvalidPayload, replay_length, require_comparable_digest,
+    verify_complete_image, verify_file_structure,
 };
 use crate::noise::{is_archive_noise_record, is_external_tracker_or_ad_host};
 use crate::pathmap::{
@@ -3582,23 +3584,19 @@ async fn fetch_record_bytes(
 					.or_else(|| response.headers().get(reqwest::header::CONTENT_TYPE))
 					.and_then(|value| value.to_str().ok())
 					.map(str::to_owned);
-                match response
-                    .bytes()
+                let mut replay = ReplayBody::new(&response, length, &record.digest)?;
+                let collected = replay.stream(response)
+                    .try_fold(Vec::new(), |mut bytes, chunk| async move {
+                        bytes.extend_from_slice(&chunk);
+                        Ok(bytes)
+                    })
                     .await
-                    .with_context(|| format!("failed to read {}", record.original))
-                {
-					Ok(bytes) => {
-						verify_length(length, bytes.len() as u64)
-							.with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
-						if let Some(mut digest) = PayloadDigest::from_cdx(&record.digest) {
-							digest.update(&bytes);
-							digest.verify().with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
-						}
-						return Ok(SnapshotBody {
-							bytes: bytes.to_vec(),
-							content_type,
-						});
-					}
+                    .with_context(|| format!("failed to read {}", record.original));
+                match collected {
+                    Ok(bytes) => {
+                        replay.verify().with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
+                        return Ok(SnapshotBody { bytes, content_type });
+                    }
                     Err(error) if is_retryable_snapshot_error(&error) => {
                         if try_activate_ssh_for_snapshot_error(client, record, &error) {
                             attempt = 0;
@@ -4214,8 +4212,7 @@ async fn fetch_snapshot_response_once(
     max_not_found_retries: usize,
 ) -> Result<SnapshotResponseAttempt> {
     let response = client
-        .get(snapshot_url.clone())
-        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .get_replay(snapshot_url.clone())
         .send()
         .await
         .with_context(|| format!("failed to request {}", record.original))?;
@@ -4842,7 +4839,8 @@ async fn stream_response_to_file(
     if target.reject_html && is_html_content_type_header(response_content_type.as_deref()) {
         return Ok(StreamedOutcome::Published(LimitedDownloadOutcome::RejectedHtml));
     }
-    let response_content_length = response.content_length();
+    let mut replay = ReplayBody::new(&response, length, &record.digest)?;
+    let response_content_length = replay.decoded_content_length(&response);
     if response_content_length.is_some_and(|length| length > target.max_bytes) {
         return Ok(StreamedOutcome::Published(
             LimitedDownloadOutcome::SizeLimitExceeded,
@@ -4873,8 +4871,7 @@ async fn stream_response_to_file(
         }
     };
     let mut file = fs::File::from_std(file);
-    let mut digest = PayloadDigest::from_cdx(&record.digest);
-    let mut stream = response.bytes_stream();
+    let mut stream = replay.stream(response);
     let mut written = 0u64;
     let mut prefix = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -4897,18 +4894,12 @@ async fn stream_response_to_file(
                 };
             }
         }
-        if let Some(digest) = &mut digest {
-            digest.update(&chunk);
-        }
         file.write_all(&chunk).await?;
     }
-    verify_length(length, written)
-        .with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
+    drop(stream);
     file.flush().await?;
     drop(file);
-    if let Some(digest) = digest
-        && let Err(mismatch) = digest.verify()
-    {
+    if let Err(mismatch) = replay.verify() {
         let context = format!("verifying {} at {}", record.original, record.timestamp);
         let content_type_compatible = response_content_type.as_deref().is_none_or(|ct| {
             let base = ct
@@ -4918,7 +4909,8 @@ async fn stream_response_to_file(
                 .to_ascii_lowercase();
             base.starts_with("image/") || base == "application/octet-stream"
         });
-        if length == Some(written)
+        if matches!(mismatch, InvalidPayload::DigestMismatch { .. })
+            && length == Some(written)
             && response_content_length.is_none_or(|cl| cl == written)
             && content_type_compatible
             && verify_complete_image(&temporary, &record.mimetype).await?

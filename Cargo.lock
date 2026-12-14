@@ -2428,9 +2428,11 @@ dependencies = [
 
 [[package]]
 name = "webarchive-downloader-rust"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
+ "async-compression",
+ "bytes",
  "chrono",
  "clap",
  "cssparser",
@@ -2452,6 +2454,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
  "url",
  "wiremock",
  "zip",

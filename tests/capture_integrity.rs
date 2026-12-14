@@ -34,6 +34,175 @@ fn game_zip() -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
+/// Generates an origin's HTTP representation for a mock identity replay.
+async fn encode_http_body(coding: &str, body: &[u8]) -> Vec<u8> {
+    use async_compression::tokio::write::{BrotliEncoder, GzipEncoder, ZlibEncoder};
+    use tokio::io::{AsyncWrite, AsyncWriteExt};
+    let mut bytes = Vec::new();
+    let mut encoder: Box<dyn AsyncWrite + Unpin + '_> = match coding {
+        "br" => Box::new(BrotliEncoder::new(&mut bytes)),
+        "gzip" => Box::new(GzipEncoder::new(&mut bytes)),
+        "deflate" => Box::new(ZlibEncoder::new(&mut bytes)),
+        _ => unreachable!(),
+    };
+    encoder.write_all(body).await.unwrap();
+    encoder.shutdown().await.unwrap();
+    drop(encoder);
+    bytes
+}
+
+/// The archive can index the origin's encoded payload or a payload compressed only during replay.
+#[tokio::test]
+async fn publishes_decoded_files_when_the_index_matches_the_encoded_or_decoded_representation() {
+    let server = MockServer::start().await;
+    let output = tempfile::tempdir().unwrap();
+    let mut discovery = String::new();
+    let css = "body { color: teal; }\n".repeat(20);
+    let binary = dos_image();
+    for (name, mime, plain, coding, indexed_encoded) in [
+        ("album.css", "text/css", css.as_bytes(), "gzip", true),
+        (
+            "setup.exe",
+            "application/octet-stream",
+            binary.as_slice(),
+            "br",
+            true,
+        ),
+        (
+            "manual.bin",
+            "application/octet-stream",
+            css.as_bytes(),
+            "deflate",
+            false,
+        ),
+    ] {
+        let encoded = encode_http_body(coding, plain).await;
+        let indexed = if indexed_encoded {
+            encoded.as_slice()
+        } else {
+            plain
+        };
+        let origin_length = indexed.len().to_string();
+        let url = format!("http://example.com/{name}");
+        let row = format!("{NEW} {url} {mime} 200 {} -\n", sha1(indexed));
+        discovery += &row;
+        Mock::given(path("/cdx/search/cdx"))
+            .and(query_param("url", &url))
+            .and(query_param("matchType", "exact"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(row))
+            .mount(&server)
+            .await;
+        Mock::given(path(format!("/web/{NEW}id_/{url}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(encoded)
+                    .insert_header("content-type", mime)
+                    .insert_header("content-encoding", coding)
+                    .insert_header("x-archive-orig-content-length", origin_length),
+            )
+            .mount(&server)
+            .await;
+    }
+    let result = download(&server, output.path(), discovery).await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        std::fs::read(output.path().join("album.css")).unwrap(),
+        css.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(output.path().join("setup.exe")).unwrap(),
+        binary
+    );
+    assert_eq!(
+        std::fs::read(output.path().join("manual.bin")).unwrap(),
+        css.as_bytes()
+    );
+}
+
+/// Invalid compression, conflicting metadata and incomplete ranges must all try an older capture.
+#[tokio::test]
+async fn retries_invalid_encoded_captures_without_publishing_partial_data() {
+    let server = MockServer::start().await;
+    let output = tempfile::tempdir().unwrap();
+    let plain = b"the original album description".repeat(32);
+    let encoded = encode_http_body("gzip", &plain).await;
+    let old = b"older surviving capture";
+    let mut discovery = String::new();
+    for (name, mime, status, payload, indexed, origin_length) in [
+        // The compressed bytes match CDX, but the gzip trailer is incomplete.
+        (
+            "truncated.html",
+            "text/html",
+            200,
+            &encoded[..encoded.len() - 6],
+            &encoded[..encoded.len() - 6],
+            encoded.len() - 6,
+        ),
+        // Length and SHA-1 describe two different representations.
+        (
+            "inconsistent.bin",
+            "application/octet-stream",
+            200,
+            &encoded[..],
+            &encoded[..],
+            plain.len(),
+        ),
+        // Content-Range must cover all wire bytes even when the decoded bytes have the expected length.
+        (
+            "partial.bin",
+            "application/octet-stream",
+            206,
+            &encoded[..],
+            &plain[..],
+            plain.len(),
+        ),
+    ] {
+        discovery += &captures(
+            &server,
+            name,
+            mime,
+            &[
+                (NEW, sha1(indexed), status, payload),
+                (OLD, sha1(old), 200, old),
+            ],
+        )
+        .await;
+        let mut response = ResponseTemplate::new(status)
+            .set_body_bytes(payload)
+            .insert_header("content-encoding", "gzip")
+            .insert_header("x-archive-orig-content-length", origin_length.to_string());
+        if status == 206 {
+            response = response.insert_header(
+                "content-range",
+                format!("bytes 0-{}/{}", plain.len() - 1, plain.len()),
+            );
+        }
+        Mock::given(path(format!("/web/{NEW}id_/http://example.com/{name}")))
+            .respond_with(response)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    let result = download(&server, output.path(), discovery).await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for name in ["inconsistent.bin", "partial.bin"] {
+        assert_eq!(std::fs::read(output.path().join(name)).unwrap(), old);
+    }
+    let html = std::fs::read_to_string(output.path().join("truncated.html")).unwrap();
+    assert!(
+        html.contains(OLD) && html.ends_with("older surviving capture"),
+        "{html}"
+    );
+}
+
 /// Registers exact CDX and replay responses and returns the selected host-discovery row.
 async fn captures(
     server: &MockServer,
