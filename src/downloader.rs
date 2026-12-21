@@ -7599,7 +7599,9 @@ mod tests {
             .and(query_param("matchType", "exact"))
             .and(query_param("url", missing_ext_img))
             .respond_with(ResponseTemplate::new(200))
-            .expect(1)
+            // Shared CDX pacing can make the empty lookup old enough for
+            // one late retry. The clock-controlled tests cover eligibility.
+            .expect(1..=2)
             .mount(&server)
             .await;
 
@@ -7662,6 +7664,10 @@ mod tests {
 
         assert_eq!(report.downloaded, 2);
         assert_eq!(report.extra_downloads, 1);
+        // Each unavailable asset counts once even if the empty lookup ran twice.
+        assert_eq!(report.linked_files_unavailable, 3);
+        assert_eq!(report.remote_assets, 3);
+        assert_eq!(report.remote_trackers, 1);
         assert_eq!(report.missing_local_links, 0);
         assert_eq!(
             std::fs::read(output.path().join("_hosts/img123.imageshack.us/img123/shot.jpg"))
