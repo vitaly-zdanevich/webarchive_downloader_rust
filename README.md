@@ -458,6 +458,14 @@ can contain historical content. Common cPanel/hosting placeholder paths such as
 `cgi-sys/`, `img-sys/`, `sys_cpanel/`, `cgi-bin/`, and root `welcome.png` IIS
 placeholder images are skipped.
 
+Rewriting a numbered page URL such as `?page=2` can break a legacy click
+handler that reads `href.split('?')[1]`. For pages loading a standalone script
+with this pattern, the downloader adds a small inline fallback to saved
+same-document `p` or `page` links. It keeps the handler's normal result. If the
+handler throws a `TypeError`, a click can follow the saved link and a direct
+`onclick()` call can navigate to the same page. This does not emulate a live
+AJAX backend. Use `--no-rewrite` to preserve the original bytes.
+
 After post-processing, the downloader scans local references in generated HTML,
 CSS, and static JavaScript strings. It checks standalone scripts from each
 known loading directory. It also reports script links that escape a project

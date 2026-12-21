@@ -985,3 +985,43 @@ async fn identical_css_versions_create_a_traceable_alias() {
 	assert_eq!(alias["source_path"], "site.css");
 	assert_eq!(alias["referred_from"], "index.html");
 }
+
+/// A legacy query parser can throw after static rewriting. Install a fallback
+/// only for saved same-document pages, and only once across resumed crawls.
+#[tokio::test]
+async fn legacy_query_paging_preserves_static_click_and_keyboard_destinations() {
+	let server = MockServer::start().await;
+	let output = tempfile::tempdir().unwrap();
+	let ts = "20130504000000";
+	let page = "http://example.com/collection/";
+	let script = "http://example.com/controls.js";
+	let next = format!("{page}?page=2");
+	let mut records = String::new();
+	for url in [page, &next, "http://example.com/collection/?view=2", "http://example.com/other/?page=2"] {
+		records.push_str(&format!("{ts} {url} text/html 200 PAGE 200\n"));
+	}
+	records.push_str(&format!("{ts} {script} application/javascript 200 SCRIPT 120\n"));
+	mock_cdx(&server, "example.com", "host", &records).await;
+	for url in [&next, "http://example.com/collection/?view=2", "http://example.com/other/?page=2"] {
+		mock_capture(&server, ts, url, 200, "<title>More exhibits</title>").await;
+	}
+	mock_capture(&server, ts, page, 200, r#"<html><body>
+		<a href="?page=2" id="next">Next</a>
+		<a href="?page=3">Missing</a>
+		<a href="?view=2">Other view</a>
+		<a href="/other/?page=2">Other page</a>
+		<a href="?page=2" target="_blank">New window</a>
+		<a href="?page=2#details">Fragment</a>
+		<script src="/controls.js"></script></body></html>"#).await;
+	mock_capture(&server, ts, script, 200, r#"var a = document.getElementById('next');
+		a.onclick = function () { return this.href.split('?')[1].split('&')[0]; };"#).await;
+	let config = options(output.path(), None);
+	crawl_example_host(&server, config.clone()).await;
+	let read = || std::fs::read_to_string(output.path().join("collection/index.html")).unwrap();
+	let html = read();
+	assert_eq!(html.matches("data-wayback-page=\"\"").count(), 1, "{html}");
+	assert_eq!(html.matches("<script data-wayback-paging>").count(), 1);
+	assert!(html.contains("href=\"index__q_") && html.contains("location.assign(href)"));
+	crawl_example_host(&server, config).await;
+	assert_eq!(read(), html);
+}

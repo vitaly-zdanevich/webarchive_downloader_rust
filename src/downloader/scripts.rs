@@ -148,6 +148,7 @@ pub(super) async fn rewrite_standalone_scripts(
 	referrers: &HashMap<String, Vec<(PathBuf, Url)>>,
 ) -> Result<usize> {
 	let mut pages: BTreeMap<PathBuf, Vec<ScriptChoice>> = BTreeMap::new();
+	let mut paging_loaders = HashSet::new();
 	let mut visited = HashSet::new();
 	let reserved: HashSet<&Path> = known_paths.values().map(PathBuf::as_path).collect();
 	let mut loaders_by_path: HashMap<&Path, Vec<(PathBuf, Url)>> = HashMap::new();
@@ -204,6 +205,7 @@ pub(super) async fn rewrite_standalone_scripts(
 			mapper,
 		)?;
 		let literals = crate::javascript::strings(&source);
+		let reads_click_query = super::paging::reads_click_query(&source, &literals);
 		// Embedded HTML can link to the current document's query. Keep its full base in that case.
 		let has_markup = literals
 			.iter()
@@ -258,6 +260,9 @@ pub(super) async fn rewrite_standalone_scripts(
 			};
 			if !orphan {
 				for page in loaders {
+					if reads_click_query {
+						paging_loaders.insert(page.clone());
+					}
 					pages.entry(page).or_default().push(ScriptChoice {
 						original: script.local_path.clone(),
 						variant_prefix: prefix.clone(),
@@ -296,21 +301,30 @@ pub(super) async fn rewrite_standalone_scripts(
 		}
 	}
 	let mut hashes_by_path = HashMap::new();
+	let numbered_pages = (!paging_loaders.is_empty()).then(|| super::paging::pages(root, mapper, known_paths));
 	for (page, choices) in pages {
 		let path = root.join(&page);
 		let bytes = fs::read(&path).await?;
-		if let Ok(html) = std::str::from_utf8(&bytes)
-			&& (choices
-				.iter()
-				.any(|choice| choice.selected != choice.original)
-				|| html.contains("wayback-script-")
-				|| html
-					.as_bytes()
-					.windows(9)
-					.any(|word| word.eq_ignore_ascii_case(b"integrity")))
-			&& let Some(updated) =
-				select_script_sources(root, html, &page, &choices, &reserved, &mut hashes_by_path)?
+		let Ok(html) = std::str::from_utf8(&bytes) else { continue };
+		let mut updated = None;
+		if choices
+			.iter()
+			.any(|choice| choice.selected != choice.original)
+			|| html.contains("wayback-script-")
+			|| html
+				.as_bytes()
+				.windows(9)
+				.any(|word| word.eq_ignore_ascii_case(b"integrity"))
 		{
+			updated = select_script_sources(root, html, &page, &choices, &reserved, &mut hashes_by_path)?;
+		}
+		if let Some(numbered) = &numbered_pages
+			&& paging_loaders.contains(&page)
+			&& let Some(guarded) = super::paging::guard(updated.as_deref().unwrap_or(html), &page, numbered)?
+		{
+			updated = Some(guarded);
+		}
+		if let Some(updated) = updated {
 			write_bytes_atomic(&path, updated.as_bytes()).await?;
 		}
 	}
