@@ -1,3 +1,4 @@
+mod asset_origins;
 mod replay_body;
 mod scripts;
 
@@ -802,6 +803,7 @@ pub async fn download_site(
             }
         }
 
+        let mut stylesheet_aliases = HashMap::new();
         if let Some(max_bytes) = options.extra_download_max_bytes
             && !options.cancellation.is_cancelled()
         {
@@ -825,6 +827,7 @@ pub async fn download_site(
             report.recovered_static_assets = recovery_report.recovered;
             report.unavailable_static_assets = recovery_report.unavailable;
             report.integrity_failures += recovery_report.integrity_failures;
+            stylesheet_aliases = recovery_report.stylesheet_aliases;
         }
 
         let alternate_page_aliases = if !options.cancellation.is_cancelled() {
@@ -849,7 +852,7 @@ pub async fn download_site(
 
         let post_recovery_static_aliases = if !options.cancellation.is_cancelled() {
             let created =
-                create_missing_static_asset_aliases(&options.output_dir, &options.cancellation)
+                create_missing_static_asset_aliases(&options.output_dir, &options.cancellation, &stylesheet_aliases)
                     .await?;
             if created > 0 {
                 println!("created {created} local aliases for missing static assets");
@@ -1027,6 +1030,7 @@ pub async fn repair_output_dir(
         output_dir: options.output_dir.clone(),
         ..RepairReport::default()
     };
+    let mut stylesheet_aliases = HashMap::new();
 
     if let Some(max_bytes) = options.extra_download_max_bytes {
         let records = fetch_recovery_records(&client, &mapper, &options).await?;
@@ -1038,7 +1042,7 @@ pub async fn repair_output_dir(
             from: options.from.clone(),
             to: options.to.clone(),
             strategy: options.strategy,
-			recovery: Arc::new(RecoveryState::default()),
+            recovery: Arc::new(RecoveryState::open(&options.output_dir)?),
 			originals_by_path: selected_records_by_path.clone(),
 			candidates_by_path,
         };
@@ -1062,6 +1066,7 @@ pub async fn repair_output_dir(
         report.recovered_static_assets = recovery_report.recovered;
         report.unavailable_static_assets = recovery_report.unavailable;
         report.integrity_failures += recovery_report.integrity_failures;
+        stylesheet_aliases = recovery_report.stylesheet_aliases;
 
         if !options.cancellation.is_cancelled() {
             let alternate_page_aliases = create_missing_static_asset_aliases_from_alternate_pages(
@@ -1099,7 +1104,7 @@ pub async fn repair_output_dir(
         report.aliases_created = alias_report.created + directory_aliases;
 
         let static_asset_aliases =
-            create_missing_static_asset_aliases(&options.output_dir, &options.cancellation).await?;
+            create_missing_static_asset_aliases(&options.output_dir, &options.cancellation, &stylesheet_aliases).await?;
         if static_asset_aliases > 0 {
             println!("created {static_asset_aliases} local aliases for missing static assets");
         }
@@ -2264,6 +2269,8 @@ struct StaticAssetRecoveryReport {
     recovered: usize,
     unavailable: usize,
     integrity_failures: usize,
+    /// Evidence-backed substitutes to publish only after exact recovery finishes.
+    stylesheet_aliases: HashMap<PathBuf, PathBuf>,
 }
 
 /// Recovers available assets while counting exhausted replay failures as unavailable.
@@ -2289,6 +2296,7 @@ async fn recover_missing_static_assets(
     );
 
     let mut report = StaticAssetRecoveryReport::default();
+    let origins = asset_origins::AssetOrigins::new(mapper, &fallback_options.recovery, &targets);
     for target in targets {
         if cancellation.is_cancelled() {
             break;
@@ -2305,15 +2313,19 @@ async fn recover_missing_static_assets(
             let lookup = find_missing_static_asset_record(
                 client,
                 archive_root,
-                mapper,
                 fallback_options,
-                &target,
+                origins.candidates(mapper, &target),
                 max_bytes,
             )
             .await?;
             match lookup.record {
                 Some(record) => record,
                 None => {
+                    if !lookup.inconclusive
+                        && let Some(source) = origins.css_source(output_dir, mapper, &target, max_bytes).await?
+                    {
+                        report.stylesheet_aliases.insert(target, source);
+                    }
                     report.unavailable += 1;
                     continue;
                 }
@@ -2366,6 +2378,7 @@ async fn recover_missing_static_assets(
 async fn create_missing_static_asset_aliases(
     output_dir: &Path,
     cancellation: &CancellationFlag,
+    stylesheet_aliases: &HashMap<PathBuf, PathBuf>,
 ) -> Result<usize> {
     let links = missing_static_asset_links(output_dir)?;
     let mut created = 0;
@@ -2380,9 +2393,12 @@ async fn create_missing_static_asset_aliases(
             continue;
         }
 
-        let Some((source, reason)) =
+        let alias = if let Some(source) = stylesheet_aliases.get(&link.target) {
+            Some((source.clone(), "static_asset_identical_css_versions"))
+        } else {
             existing_static_asset_alias_source(output_dir, &link.source, &link.target).await?
-        else {
+        };
+        let Some((source, reason)) = alias else {
             continue;
         };
         if let Some(parent) = destination.parent() {
@@ -2799,6 +2815,13 @@ async fn existing_static_asset_alias_source(
     source: &Path,
     target: &Path,
 ) -> Result<Option<(PathBuf, &'static str)>> {
+    // Identical query hashes on different hosts say nothing about CSS content.
+    // Only the evidence-backed same-host substitution may fill these paths.
+    if crate::pathmap::is_generated_filename(target)
+        && target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("css"))
+    {
+        return Ok(None);
+    }
     let mut matches = Vec::new();
     for candidate in static_asset_alias_candidates(target) {
         if !local_candidate_reference_exists(output_dir, source, &candidate).await? {
@@ -3205,6 +3228,8 @@ fn is_recoverable_static_asset(path: &Path) -> bool {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct ExtraDownloadLookup {
     record: Option<CdxRecord>,
+    /// A failed lookup or over-limit capture cannot prove an exact version absent.
+    inconclusive: bool,
 }
 
 /// Keeps unknown-length captures eligible; actual response sizes are checked on download.
@@ -3215,14 +3240,13 @@ fn extra_download_record_fits_limit(record: &CdxRecord, max_bytes: u64) -> bool 
 async fn find_missing_static_asset_record(
     client: &WaybackClient,
     archive_root: &Url,
-    mapper: &SiteMapper,
     fallback_options: &FallbackOptions,
-    target: &Path,
+    candidates: Vec<String>,
     max_bytes: u64,
 ) -> Result<ExtraDownloadLookup> {
     let mut lookup = ExtraDownloadLookup::default();
 
-    for candidate in mapper.original_url_candidates_for_local_path(target) {
+    for candidate in candidates {
         for target in fallback_capture_targets(&candidate) {
             let mut query = CdxQuery::new(
                 target.clone(),
@@ -3241,6 +3265,7 @@ async fn find_missing_static_asset_record(
                     Err(error) if is_cdx_connectivity_error(&error) => return Err(error),
                     Err(error) => {
                         eprintln!("static asset CDX lookup failed for {target}: {error:#}");
+                        lookup.inconclusive = true;
                         continue;
                     }
                 };
@@ -3250,6 +3275,7 @@ async fn find_missing_static_asset_record(
                     lookup.record = Some(record);
                     return Ok(lookup);
                 }
+                lookup.inconclusive = true;
             }
         }
     }
@@ -5339,6 +5365,17 @@ mod tests {
         assert_eq!(paths[image], PathBuf::from("_hosts/media.test/art.gif"));
     }
 
+    /// An unrelated host can have another site's CSS at the same hashed path.
+    #[tokio::test]
+    async fn versioned_stylesheet_aliases_never_cross_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = Path::new("theme__q_1234567890abcdef.css");
+        let other = dir.path().join("_hosts/other.test");
+        fs::create_dir_all(&other).await.unwrap();
+        fs::write(other.join(target), "body { color: red }").await.unwrap();
+        assert!(existing_static_asset_alias_source(dir.path(), Path::new("index.html"), target).await.unwrap().is_none());
+    }
+
 	/// Distinct replay originals can share a local path without sharing availability.
 	#[test]
 	fn replay_attempts_keep_original_host_and_query_variants() {
@@ -5930,7 +5967,7 @@ mod tests {
         )
         .unwrap();
 
-        let created = create_missing_static_asset_aliases(root, &CancellationFlag::new())
+        let created = create_missing_static_asset_aliases(root, &CancellationFlag::new(), &HashMap::new())
             .await
             .unwrap();
 
@@ -5953,7 +5990,7 @@ mod tests {
         )
         .unwrap();
 
-        let created = create_missing_static_asset_aliases(root, &CancellationFlag::new())
+        let created = create_missing_static_asset_aliases(root, &CancellationFlag::new(), &HashMap::new())
             .await
             .unwrap();
 
@@ -6164,7 +6201,7 @@ mod tests {
         )
         .unwrap();
 
-        let created = create_missing_static_asset_aliases(root, &CancellationFlag::new())
+        let created = create_missing_static_asset_aliases(root, &CancellationFlag::new(), &HashMap::new())
             .await
             .unwrap();
 

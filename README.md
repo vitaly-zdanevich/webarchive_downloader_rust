@@ -223,6 +223,17 @@ Resume uses local references and the journal without replaying healthy files.
 An interrupted final journal entry is ignored with a warning; earlier
 successful entries remain usable.
 
+Static recovery looks up versioned assets using the original URLs in the journal.
+It skips guesses based on generated query hashes or script filenames. When no
+exact capture exists for a CSS URL with only a numeric version such as
+`?v=12`, `?ver=3.2b` or `?version=4`, the downloader can copy a saved stylesheet
+at the same host and path. It requires at least two distinct saved variants,
+matching published bytes and no conflicting CDX digests. The primary host and
+its www spelling share a namespace. Other hosts remain separate. The alias
+journal identifies these substitutions as `static_asset_identical_css_versions`.
+The saved variants provide evidence for a fallback. They cannot prove what the
+missing version contained.
+
 Exact CDX responses are reused across recovery passes within one run. A long
 crawl can recheck an empty external asset lookup once after linked discovery.
 Empty results expire between runs, and CDX failures are never cached as

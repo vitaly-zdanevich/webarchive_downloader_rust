@@ -167,7 +167,12 @@ impl SiteMapper {
 		}
 	}
 
+    /// Infers URL spellings only for names that could be reversed. Generated names
+    /// need a recorded original URL, since their hashes do not encode the input.
     pub fn original_url_candidates_for_local_path(&self, local_path: &Path) -> Vec<String> {
+        if is_generated_filename(local_path) {
+            return Vec::new();
+        }
         let mut components = local_path
             .components()
             .filter_map(|component| match component {
@@ -206,6 +211,28 @@ impl SiteMapper {
         candidates.dedup();
         candidates
     }
+}
+
+/// Recognizes the query suffix and per-document script names emitted by the mapper.
+pub(crate) fn is_generated_filename(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return false };
+    let is_hash = |value: &str, length| value.len() == length &&
+        value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if let Some((_, tail)) = name.rsplit_once("__q_")
+        && is_hash(tail.split_once('.').map_or(tail, |(hash, _)| hash), 16)
+        && tail.matches('.').count() <= 1
+    {
+        return true;
+    }
+    name.strip_prefix("wayback-script-").and_then(|name| name.strip_suffix(".js"))
+        .and_then(|name| name.split_once('-'))
+        .is_some_and(|(source, edition)| {
+            let edition = match edition.split_once('-') {
+                Some((hash, suffix)) if suffix.parse::<u64>().is_ok() => hash,
+                _ => edition,
+            };
+            is_hash(source, 64) && is_hash(edition, 64)
+        })
 }
 
 enum HostLookup<'a> {
@@ -804,6 +831,20 @@ mod tests {
                 "https://www.example.com/shared/logo.gif".to_owned(),
             ]
         );
+    }
+
+    /// Irreversible local names must not leak into CDX even without a journal.
+    #[test]
+    fn refuses_to_invent_originals_for_generated_filenames() {
+        let mapper = SiteMapper::new("example.org").unwrap();
+        let digest = "a".repeat(64);
+        for filename in ["photo__q_0123456789abcdef.jpg", "data__q_0000000000000000",
+            &format!("wayback-script-{digest}-{digest}-1.js")] {
+            assert!(mapper.original_url_candidates_for_local_path(Path::new(filename)).is_empty());
+        }
+        for filename in ["archive__q_real.css", "photo__q_0123456789abcdef.large.jpg", "wayback-script-help.js"] {
+            assert!(!mapper.original_url_candidates_for_local_path(Path::new(filename)).is_empty());
+        }
     }
 
     #[test]

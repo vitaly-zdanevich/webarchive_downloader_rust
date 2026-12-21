@@ -131,6 +131,15 @@ impl RecoveryState {
 			.map(|entry| entry.references.clone()).unwrap_or_default()
 	}
 
+	/// Visits the latest saved evidence once for bulk lookups. The callback holds
+	/// the journal lock and must not do I/O or call back into the recovery state.
+	pub fn visit_saved(&self, mut visit: impl FnMut(&CaptureEvent)) {
+		let state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+		for capture in state.captures.values() {
+			visit(capture);
+		}
+	}
+
 	/// Recovers the original resolution context for scripts on an already saved page.
 	pub fn page_scripts(&self, path: &Path) -> Option<(url::Url, Vec<String>)> {
 		let state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());

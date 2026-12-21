@@ -920,3 +920,68 @@ async fn discovers_linked_pages_and_nested_assets_on_new_and_resumed_runs() {
 		);
 	}
 }
+
+/// Versioned resources must use their real URLs at CDX. The exact result takes
+/// precedence, and only matching saved CSS editions can supply a missing version.
+#[tokio::test]
+async fn fresh_download_recovers_versioned_stylesheets_without_querying_generated_names() {
+	let server = MockServer::start().await;
+	let output = tempfile::tempdir().unwrap();
+	let ts = "20090304050607";
+	let page = "http://example.com/entries/list.html";
+	let base = "http://example.com/assets/reader.css";
+	let missing = format!("{base}?ver=3.2b");
+	let exact = format!("{base}?ver=5");
+	let style = "p { color: teal }";
+	let edition = "p { color: indigo }";
+	let records = format!("{ts} {page} text/html 200 PAGE 100\n{ts} {base} text/css 200 CSS 42\n{ts} {base}?ver=2 text/css 200 CSS 42\n");
+	mock_cdx(&server, "example.com", "host", &records).await;
+	mock_cdx(&server, &missing, "exact", "").await;
+	mock_cdx(&server, &exact, "exact", &format!("{ts} {exact} text/css 200 NEW 42\n")).await;
+	mock_capture(&server, ts, page, 200, &format!("<link rel='stylesheet' href='{missing}'><link rel='stylesheet' href='{exact}'>")).await;
+	mock_capture(&server, ts, &exact, 200, edition).await;
+	mock_capture(&server, ts, &format!("{base}?ver=2"), 200, style).await;
+	mock_capture(&server, ts, base, 200, style).await;
+	let report = crawl_example_host(&server, options(output.path(), Some(4096))).await;
+	let mapper = SiteMapper::new("example.com").unwrap();
+	let read = |url: &str| std::fs::read_to_string(output.path().join(mapper.local_path_for_url(url, "text/css").unwrap()));
+	assert_eq!(read(&exact).unwrap(), edition);
+	// The exact capture disagrees with the first two. Guessing would lose fidelity.
+	assert!(read(&missing).is_err());
+	assert_eq!(report.static_asset_aliases_created, 0);
+	assert_eq!(report.unique_missing_targets, 1);
+	let lookups: Vec<_> = server.received_requests().await.unwrap().into_iter()
+		.filter(|r| r.url.path() == "/cdx/search/cdx")
+		.filter_map(|r| r.url.query_pairs().find(|(key, _)| key == "url").map(|(_, url)| url.into_owned())).collect();
+	assert_eq!(lookups.iter().filter(|url| **url == missing).count(), 1, "{lookups:?}");
+	assert!(lookups.iter().all(|url| !url.contains("__q_")), "{lookups:?}");
+}
+
+/// An empty build marker and an unversioned capture can independently attest
+/// to the same stylesheet. Journal the substitution and preserve the page URL.
+#[tokio::test]
+async fn identical_css_versions_create_a_traceable_alias() {
+	let server = MockServer::start().await;
+	let output = tempfile::tempdir().unwrap();
+	let ts = "20060101000000";
+	let base = "http://example.com/site.css";
+	let missing = "http://example.com/site.css?v=201001";
+	let body = "main { color: green }";
+	mock_cdx(&server, "example.com", "host", &format!("{ts} http://example.com/ text/html 200 PAGE 60\n{ts} {base} text/css 200 CSS 42\n{ts} {base}?v= text/css 200 CSS 42\n")).await;
+	mock_cdx(&server, missing, "exact", "").await;
+	mock_capture(&server, ts, "http://example.com/", 200, "<link rel='stylesheet' href='site.css?v=201001'>").await;
+	mock_capture(&server, ts, base, 200, body).await;
+	mock_capture(&server, ts, &format!("{base}?v="), 200, body).await;
+	let report = crawl_example_host(&server, options(output.path(), Some(4096))).await;
+	assert_eq!(report.static_asset_aliases_created, 1);
+	assert_eq!(report.missing_local_links, 0);
+	assert_eq!(report.unavailable_static_assets, 0);
+	let target = SiteMapper::new("example.com").unwrap().local_path_for_url(missing, "text/css").unwrap();
+	assert_eq!(std::fs::read_to_string(output.path().join(&target)).unwrap(), body);
+	let journal = std::fs::read_to_string(output.path().join(".wayback-state/aliases.jsonl")).unwrap();
+	let alias: serde_json::Value = serde_json::from_str(&journal).unwrap();
+	assert_eq!(alias["reason"], "static_asset_identical_css_versions");
+	assert_eq!(alias["target_path"], target.to_str().unwrap());
+	assert_eq!(alias["source_path"], "site.css");
+	assert_eq!(alias["referred_from"], "index.html");
+}
