@@ -90,7 +90,7 @@ struct Cli {
     #[arg(long)]
     no_validate_links: bool,
 
-    /// Return exit code 2 for missing links, mismatched phpBB post fragments, escaping script URLs, source-less images, or HTML error pages.
+    /// Return exit code 2 for missing links, mismatched phpBB post fragments, URLs escaping the project, source-less images, or HTML error pages.
     #[arg(long, conflicts_with = "no_validate_links")]
     strict_validate_links: bool,
 
@@ -219,7 +219,7 @@ async fn run(started_at: Instant) -> Result<ExitCode> {
             ExitCode::FAILURE
         } else if cli.strict_validate_links
             && (report.missing_local_links > 0 || report.missing_image_sources > 0
-                || report.unusable_html_files > 0 || report.escaping_script_links > 0
+                || report.unusable_html_files > 0 || report.escaping_script_links > 0 || report.escaping_document_links > 0
                 || report.mismatched_post_fragments > 0)
         {
             ExitCode::from(2)
@@ -263,7 +263,7 @@ async fn run(started_at: Instant) -> Result<ExitCode> {
         ExitCode::FAILURE
     } else if cli.strict_validate_links
         && (report.missing_local_links > 0 || report.missing_image_sources > 0
-            || report.unusable_html_files > 0 || report.escaping_script_links > 0
+            || report.unusable_html_files > 0 || report.escaping_script_links > 0 || report.escaping_document_links > 0
             || report.mismatched_post_fragments > 0)
     {
         ExitCode::from(2)
@@ -334,9 +334,10 @@ fn validate_output_dir(output_dir: &Path, strict: bool) -> Result<ExitCode> {
 	for file in report.unusable_html.iter().take(20) {
 		println!("unusable HTML: {}", file.strip_prefix(output_dir).unwrap_or(file).display());
 	}
+    report.print_deployment_diagnostics(output_dir);
     report.print_escaping_script_links(output_dir);
     report.print_post_fragment_mismatches(output_dir);
-    if strict && (!report.escaping_script_links.is_empty() || !report.mismatched_post_fragments.is_empty()
+    if strict && (!report.escaping_document_links.is_empty() || !report.escaping_script_links.is_empty() || !report.mismatched_post_fragments.is_empty()
         || !report.missing.is_empty() || !report.missing_image_sources.is_empty() || !report.unusable_html.is_empty()) {
         Ok(ExitCode::from(2))
     } else {

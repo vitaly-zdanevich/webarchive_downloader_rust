@@ -1,3 +1,4 @@
+mod placeholders;
 mod post_anchors;
 
 pub use post_anchors::PostFragmentMismatch;
@@ -10,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use anyhow::{Context, Result, anyhow};
-use lol_html::{HtmlRewriter, Settings, element, text};
+use lol_html::{HtmlRewriter, Settings, element, end_tag, text};
 use url::Url;
 
 use crate::html_attrs::decoded_attribute;
@@ -110,6 +111,14 @@ pub struct LinkValidationReport {
     pub missing: Vec<MissingLocalLink>,
     /// Image elements that cannot render because no source attribute exists.
     pub missing_image_sources: Vec<MissingImageSource>,
+    /// Explicitly empty decorative slots in hidden, inert controls.
+    pub hidden_image_placeholders: usize,
+    /// Distinct source/URL pairs still loading remote content, excluding trackers.
+    pub remote_assets: BTreeSet<(PathBuf, String)>,
+    /// Remote resources on known analytics, advertising and counter hosts.
+    pub remote_trackers: BTreeSet<(PathBuf, String)>,
+    /// Root-relative or traversing HTML/CSS links outside a project deployment.
+    pub escaping_document_links: BTreeSet<(PathBuf, String)>,
 	/// Existing HTML files recognized as redirects or missing-content/error placeholders.
 	pub unusable_html: Vec<PathBuf>,
 	/// Static script URLs that resolve outside a project mounted below the origin root.
@@ -119,6 +128,40 @@ pub struct LinkValidationReport {
 }
 
 impl LinkValidationReport {
+    /// Separate remote dependencies and hidden controls from missing local files.
+    pub fn print_deployment_diagnostics(&self, root: &Path) {
+        println!("hidden image placeholders: {}", self.hidden_image_placeholders);
+        println!("remote assets: {}; remote trackers: {}", self.remote_assets.len(), self.remote_trackers.len());
+        println!("document links escaping the project: {}", self.escaping_document_links.len());
+        for (source, href) in self.remote_assets.iter().take(20) {
+            println!("remote asset: {} -> {href}", source.strip_prefix(root).unwrap_or(source).display());
+        }
+        for (source, href) in self.escaping_document_links.iter().take(20) {
+            println!("document link escapes project: {} -> {href}", source.strip_prefix(root).unwrap_or(source).display());
+        }
+    }
+
+    /// External navigation is intentional. Only embedded HTTP(S) dependencies
+    /// require network access for presentation, including protocol-relative URLs.
+    fn record_remote_asset(&mut self, source: &Path, reference: &ExtractedReference) {
+        if reference.origin == ReferenceOrigin::Navigation { return; }
+        let href = reference.value.trim();
+        let parsed = if href.starts_with("//") {
+            Url::parse(&format!("https:{href}"))
+        } else if href.contains(':') {
+            Url::parse(href)
+        } else { return };
+        let Ok(url) = parsed else { return };
+        if !matches!(url.scheme(), "http" | "https") { return; }
+        let Some(host) = url.host_str() else { return };
+        let entries = if crate::noise::is_external_tracker_or_ad_host(host) {
+            &mut self.remote_trackers
+        } else {
+            &mut self.remote_assets
+        };
+        entries.insert((source.to_owned(), href.to_owned()));
+    }
+
 	/// Prints distinct target fragments separately from missing files eligible for Wayback recovery.
 	pub fn print_post_fragment_mismatches(&self, root: &Path) {
 		if !self.mismatched_post_fragments.is_empty() {
@@ -224,18 +267,26 @@ pub fn validate_local_links(root: &Path) -> Result<LinkValidationReport> {
                             descriptor,
                         }),
                 );
-                html_report
-                    .references
-                    .into_iter()
-                    .map(|reference| reference.value)
-                    .collect()
+                report.hidden_image_placeholders += html_report.hidden_image_placeholders;
+                html_report.references
             } else {
-                extract_css_url_references(&input)
+                extract_typed_document_references(&input, TextDocumentKind::Css)?
             };
         let mut seen_in_file = HashSet::new();
-        for href in references {
-            if let Some(target) = resolve_local_reference(&root, &file, &href)
-                && seen_in_file.insert(href.clone()) {
+        for reference in references {
+            report.record_remote_asset(&file, &reference);
+            let href = reference.value;
+            if !seen_in_file.insert(href.clone()) { continue; }
+            let trimmed = href.trim();
+            let target = resolve_local_reference(&root, &file, &href);
+            if !should_skip_reference(trimmed) && !has_external_url_scheme(trimmed)
+                && !strip_query_and_fragment(trimmed).is_empty()
+                && (trimmed.starts_with('/') || (target.is_none() && Url::parse(trimmed).is_err()))
+            {
+                report.escaping_document_links.insert((file.clone(), href.clone()));
+                report.checked += usize::from(target.is_none());
+            }
+            if let Some(target) = target {
                 check_target(&mut report, &file, &href, target);
             }
         }
@@ -262,6 +313,7 @@ fn validate_script_links(
 		let document_bases: Vec<&Path> = pages.iter().map(PathBuf::as_path)
 			.filter(|page| directories.insert(page.parent())).collect();
 		for reference in references {
+			report.record_remote_asset(&script, &reference);
 			let href = reference.value;
 			if href.starts_with("//") || should_skip_reference(&href) || Url::parse(&href).is_ok() {
 				continue;
@@ -300,6 +352,7 @@ fn check_target(report: &mut LinkValidationReport, source: &Path, href: &str, ta
 struct HtmlReferenceReport {
     references: Vec<ExtractedReference>,
     missing_image_sources: Vec<String>,
+    hidden_image_placeholders: usize,
     /// Sources of executable script elements, for checking document-relative script URLs.
     scripts: Vec<String>,
     /// Anchor and area links with fragments on pages whose URL base is known.
@@ -330,6 +383,8 @@ fn is_embedded_subresource_link(element: &lol_html::html_content::Element<'_, '_
 fn extract_html_references(input: &str) -> Result<HtmlReferenceReport> {
     let references = Rc::new(RefCell::new(Vec::new()));
     let missing_image_sources = Rc::new(RefCell::new(Vec::new()));
+    let hidden_image_placeholders = Cell::new(0);
+    let scope = Rc::new(Cell::new(placeholders::Scope::default()));
     let scripts = RefCell::new(Vec::new());
     let post_links = RefCell::new(Vec::new());
     let has_base = Cell::new(false);
@@ -485,19 +540,42 @@ fn extract_html_references(input: &str) -> Result<HtmlReferenceReport> {
                 collect_javascript_attr!("*[onmouseout]", "onmouseout", references),
                 collect_javascript_attr!("*[onmouseover]", "onmouseover", references),
                 collect_javascript_attr!("*[onmouseup]", "onmouseup", references),
-                element!("img", move |element| {
-                    if element
-                        .get_attribute("src")
-                        .is_none_or(|value| value.trim().is_empty())
-                        && element
-                            .get_attribute("srcset")
-                            .is_none_or(|value| value.trim().is_empty())
-                    {
-                        missing_image_sources_handler
-                            .borrow_mut()
-                            .push(describe_img_without_source(element));
+                element!("a, [style], [hidden]", {
+                    let scope = Rc::clone(&scope);
+                    move |element| {
+                        if element.can_have_content() {
+                            let outer = scope.get();
+                            let inner = outer.inside(element);
+                            if inner != outer {
+                                scope.set(inner);
+                                let scope = Rc::clone(&scope);
+                                element.on_end_tag(end_tag!(move |_| {
+                                    scope.set(outer);
+                                    Ok(())
+                                }))?;
+                            }
+                        }
+                        Ok(())
                     }
-                    Ok(())
+                }),
+                element!("img", {
+                    let placeholders = &hidden_image_placeholders;
+                    move |element| {
+                        if element
+                            .get_attribute("src")
+                            .is_none_or(|value| value.trim().is_empty())
+                            && element
+                                .get_attribute("srcset")
+                                .is_none_or(|value| value.trim().is_empty())
+                        {
+                            if scope.get().inside(element).is_empty_slot(element) {
+                                placeholders.set(placeholders.get() + 1);
+                            } else {
+                                missing_image_sources_handler.borrow_mut().push(describe_img_without_source(element));
+                            }
+                        }
+                        Ok(())
+                    }
                 }),
                 element!("*[style]", move |element| {
                     if let Some(value) = decoded_attribute(element, "style") {
@@ -554,6 +632,7 @@ fn extract_html_references(input: &str) -> Result<HtmlReferenceReport> {
         scripts: scripts.into_inner(),
         references,
         missing_image_sources,
+        hidden_image_placeholders: hidden_image_placeholders.get(),
     })
 }
 
@@ -880,7 +959,12 @@ fn existing_html_navigation_target(root: &Path, file: &Path, href: &str) -> Opti
 	if !canonical.starts_with(root) { return None; }
 	let metadata = fs::metadata(&canonical).ok()?;
 	if !metadata.is_file() || metadata.len() == 0 { return None; }
-	let mut replacement = format!("{}.html", strip_query_and_fragment(href));
+	// A repaired origin-root URL must also work below a project subdirectory.
+	let mut replacement = if href.starts_with('/') {
+		crate::pathmap::relative_link(file, &candidate)
+	} else {
+		format!("{}.html", strip_query_and_fragment(href))
+	};
 	if let Some((_, fragment)) = href.split_once('#') {
 		replacement.push('#');
 		replacement.push_str(fragment);

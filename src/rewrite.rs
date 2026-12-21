@@ -292,6 +292,27 @@ impl<'a> RewriteContext<'a> {
         };
 
         let Some(local_path) = local_path else {
+            // A resource endpoint can end in '/' without being an HTML index.
+            // Keep that spelling while moving origin-root requests inside the
+            // current host's project directory, including mirrored subdomains.
+            if kind == ReferenceKind::Resource && archive_unwrapped.starts_with('/')
+                && !archive_unwrapped.starts_with("//") && resolved.path().ends_with('/')
+                && let Some(mapper) = self.mapper
+                && mapper.is_related_host(resolved.host_str()?)
+            {
+                let path = mapper.local_path_for_url(resolved.as_str(), "").ok()?;
+                let mut relative = relative_link(&self.current_local_path, path.parent()?);
+                relative.push('/');
+                if let Some(query) = resolved.query() {
+                    relative.push('?');
+                    relative.push_str(query);
+                }
+                if let Some(fragment) = fragment {
+                    relative.push('#');
+                    relative.push_str(fragment);
+                }
+                return Some(UrlRewrite::Rewrite(relative));
+            }
             let lower = archive_unwrapped.to_ascii_lowercase();
             if self.resolution_base != self.current_original
                 && !lower.starts_with("http://")

@@ -99,6 +99,14 @@ pub struct DownloadReport {
     pub missing_image_sources: usize,
     /// Static JavaScript links that escape a subpath deployment.
     pub escaping_script_links: usize,
+    /// HTML or CSS links that escape a subpath deployment.
+    pub escaping_document_links: usize,
+    /// Decorative empty slots inside hidden controls.
+    pub hidden_image_placeholders: usize,
+    /// Embedded resources still hosted remotely, excluding recognized trackers.
+    pub remote_assets: usize,
+    /// Remote requests to recognized tracker and ad hosts.
+    pub remote_trackers: usize,
     /// Distinct phpBB post fragments with a proven spelling mismatch after validation.
     pub mismatched_post_fragments: usize,
 	/// Recognized error/redirect pages remaining in the final output after validation.
@@ -135,6 +143,14 @@ pub struct RepairReport {
     pub missing_image_sources: usize,
     /// Static JavaScript links that escape a subpath deployment.
     pub escaping_script_links: usize,
+    /// HTML or CSS links that escape a subpath deployment.
+    pub escaping_document_links: usize,
+    /// Decorative empty slots inside hidden controls.
+    pub hidden_image_placeholders: usize,
+    /// Embedded resources still hosted remotely, excluding recognized trackers.
+    pub remote_assets: usize,
+    /// Remote requests to recognized tracker and ad hosts.
+    pub remote_trackers: usize,
     /// Distinct phpBB post fragments with a proven spelling mismatch after validation.
     pub mismatched_post_fragments: usize,
 	/// Recognized error/redirect pages remaining in the final output after validation.
@@ -897,6 +913,11 @@ pub async fn download_site(
         report.missing_image_sources = validation_report.missing_image_sources.len();
 		report.unusable_html_files = validation_report.unusable_html.len();
         report.escaping_script_links = validation_report.escaping_script_links.len();
+        report.escaping_document_links = validation_report.escaping_document_links.len();
+        report.hidden_image_placeholders = validation_report.hidden_image_placeholders;
+        report.remote_assets = validation_report.remote_assets.len();
+        report.remote_trackers = validation_report.remote_trackers.len();
+        validation_report.print_deployment_diagnostics(&options.output_dir);
         validation_report.print_escaping_script_links(&options.output_dir);
         report.mismatched_post_fragments = validation_report.mismatched_post_fragments.len();
         validation_report.print_post_fragment_mismatches(&options.output_dir);
@@ -1139,6 +1160,11 @@ pub async fn repair_output_dir(
         report.missing_image_sources = validation_report.missing_image_sources.len();
 		report.unusable_html_files = validation_report.unusable_html.len();
         report.escaping_script_links = validation_report.escaping_script_links.len();
+        report.escaping_document_links = validation_report.escaping_document_links.len();
+        report.hidden_image_placeholders = validation_report.hidden_image_placeholders;
+        report.remote_assets = validation_report.remote_assets.len();
+        report.remote_trackers = validation_report.remote_trackers.len();
+        validation_report.print_deployment_diagnostics(&options.output_dir);
         validation_report.print_escaping_script_links(&options.output_dir);
         report.mismatched_post_fragments = validation_report.mismatched_post_fragments.len();
         validation_report.print_post_fragment_mismatches(&options.output_dir);

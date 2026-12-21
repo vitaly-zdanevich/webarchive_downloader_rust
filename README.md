@@ -468,14 +468,18 @@ AJAX backend. Use `--no-rewrite` to preserve the original bytes.
 
 After post-processing, the downloader scans local references in generated HTML,
 CSS, and static JavaScript strings. It checks standalone scripts from each
-known loading directory. It also reports script links that escape a project
+known loading directory. It also reports links that escape a project
 subpath, even when a file with the same path exists in the archive. With no
 known loading page, it can still check origin-root URLs and module dependencies.
-It also reports image elements that still have neither `src`
-nor `srcset`, because those cannot render but do not have a target path to
-validate. By default this is a warning so partial museum builds can still
+The report separates embedded remote assets from recognized trackers and
+counts each source file and URL pair once. These are informational findings.
+External navigation links are excluded. Validation makes no network requests.
+Images without a usable `src` or `srcset` are reported separately. Explicitly
+blank decorative slots in hidden controls with `href="#"` are informational.
+Nonempty image references are checked even inside hidden elements.
+By default validation issues are warnings so partial museum builds can still
 finish. Use `--strict-validate-links` to return exit code 2 when missing local
-links, mismatched phpBB post fragments, script links escaping the project,
+links, mismatched phpBB post fragments, URLs escaping the project,
 source-less images, or recognized unusable HTML pages remain, or
 `--no-validate-links` to skip the pass.
 The summary separates missing link occurrences from distinct missing target

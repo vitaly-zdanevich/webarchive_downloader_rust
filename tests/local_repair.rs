@@ -32,6 +32,7 @@ fn repairs_existing_session_destinations_without_network() {
 	assert!(repaired.starts_with(b"<p>caf\xe9</p>"));
 	let text = String::from_utf8_lossy(&repaired);
 	assert!(text.contains("faq.php.html#help"), "{text}");
+	assert!(text.contains(r#"<area href="faq.php.html">"#), "{text}");
 	assert!(!text.contains("sid=abc"));
 	assert_eq!(fs::read_to_string(forums.join("faq.php.html")).unwrap(), "<p id='help'>FAQ</p>");
 	let again = repair(output.path(), &[]);
