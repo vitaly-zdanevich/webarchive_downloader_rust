@@ -234,9 +234,14 @@ impl FallbackOptions {
     }
 }
 
+/// Scope a cached result to the exact filters, dates, archive and selection strategy.
+fn recovery_key(query: &CdxQuery) -> Result<String> {
+	Ok(format!("{}#{:?}", query.search_url()?, query.strategy))
+}
+
 /// Reuses exact CDX responses across fallback, linked, and static-asset passes.
 async fn recovery_records(client: &WaybackClient, query: &CdxQuery, fallback: &FallbackOptions) -> Result<Vec<CdxRecord>> {
-	let key = format!("{}#{:?}", query.search_url()?, query.strategy);
+	let key = recovery_key(query)?;
 	if let Some(records) = fallback.recovery.lookup(&key) {
 		return Ok(records);
 	}
@@ -245,7 +250,7 @@ async fn recovery_records(client: &WaybackClient, query: &CdxQuery, fallback: &F
 	if !query.include_redirects && query.limit.is_none() {
 		let mut broader = query.clone();
 		broader.include_redirects = true;
-		let key = format!("{}#{:?}", broader.search_url()?, broader.strategy);
+		let key = recovery_key(&broader)?;
 		if let Some(records) = fallback.recovery.lookup(&key) {
 			return Ok(records.into_iter().filter(|record| record.status_code == 200).collect());
 		}
@@ -262,6 +267,36 @@ const MAX_NOT_FOUND_SNAPSHOT_RETRY_DELAY_SECONDS: u64 = 30;
 const DEFERRED_NOT_FOUND_RETRY_MIN_ELAPSED: Duration = Duration::from_secs(60);
 const FIRST_VERBOSE_SNAPSHOT_RETRY_ATTEMPTS: usize = 5;
 const SNAPSHOT_RETRY_LOG_EVERY_ATTEMPTS: usize = 10;
+
+/// Drain only failures old enough to benefit from another attempt. Never sleep
+/// just to enable a retry, and retain recent failures for the next phase.
+fn ready_retries<T>(pending: &mut Vec<(T, Instant)>, now: Instant) -> Vec<T> {
+    pending.extract_if(.., |(_, failed)| {
+        now.saturating_duration_since(*failed) >= DEFERRED_NOT_FOUND_RETRY_MIN_ELAPSED
+    }).map(|(item, _)| item).collect()
+}
+
+/// A negative external lookup may span more than one spelling of the URL.
+#[derive(Clone, Debug)]
+struct EmptyExternalLookup {
+    reference: String,
+    cache_keys: Vec<String>,
+}
+
+/// Reopen only the negative entries for the eligible references. The normal
+/// resolution pass still applies redirect, host, size and content restrictions.
+fn reopen_external_lookups(
+    pending: &mut Vec<(EmptyExternalLookup, Instant)>,
+    now: Instant,
+    state: &RecoveryState,
+) -> HashSet<String> {
+    ready_retries(pending, now).into_iter().map(|lookup| {
+        for key in lookup.cache_keys {
+            state.forget_empty_lookup(&key);
+        }
+        lookup.reference
+    }).collect()
+}
 
 pub async fn download_site(
     client: WaybackClient,
@@ -422,12 +457,7 @@ pub async fn download_site(
     }
 
     if !options.cancellation.is_cancelled() && !deferred_not_found_jobs.is_empty() {
-        let ready_deferred: Vec<DownloadJob> = deferred_not_found_jobs
-            .into_iter()
-            .filter_map(|(job, failed_at)| {
-                (failed_at.elapsed() >= DEFERRED_NOT_FOUND_RETRY_MIN_ELAPSED).then_some(job)
-            })
-            .collect();
+        let ready_deferred = ready_retries(&mut deferred_not_found_jobs, Instant::now());
         if !ready_deferred.is_empty() {
             println!(
                 "retrying {} primary snapshot(s) that earlier returned 404 Not Found",
@@ -438,6 +468,7 @@ pub async fn download_site(
                     break;
                 }
                 let local_path = job.local_path.clone();
+                let retry_job = job.clone();
                 match download_one(
                     &client,
                     &mapper,
@@ -494,6 +525,9 @@ pub async fn download_site(
                         report.cancelled += 1;
                     }
                     Err(error) if is_unavailable_snapshot_error(&error) => {
+                        if unavailable_snapshot_error_status(&error) == Some(StatusCode::NOT_FOUND) {
+                            deferred_not_found_jobs.push((retry_job, Instant::now()));
+                        }
                         eprintln!("deferred snapshot retry still unavailable: {error:#}");
                     }
                     Err(error) => {
@@ -513,6 +547,10 @@ pub async fn download_site(
 			let mut candidate_remappings: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
 			let mut candidate_external_remappings: HashMap<String, PathBuf> = HashMap::new();
 			let mut js_discovered_bases: HashSet<(String, String)> = HashSet::new();
+			let mut deferred_external = Vec::new();
+			let mut deferred_redirects = Vec::new();
+			let mut deferred_mappings = Vec::new();
+			let mut late_pass_started = false;
 			while !options.cancellation.is_cancelled() {
 				collect_pending_js_referrer_references(
 					&options.output_dir,
@@ -527,10 +565,21 @@ pub async fn download_site(
 				extra_download_refs.retain(|reference| {
 					checked_references.insert(canonical_extra_reference_key(&mapper, reference))
 				});
-				if extra_download_refs.is_empty() {
-					break;
+				// Run at most one late batch. Pages recovered here can still discover
+				// their own dependencies through the regular linked-download loop.
+				let late = extra_download_refs.is_empty();
+				let mut retries = Vec::new();
+				if late {
+					if late_pass_started { break; }
+					late_pass_started = true;
+					let now = Instant::now();
+					retries = ready_retries(&mut deferred_not_found_jobs, now);
+					extra_download_refs = reopen_external_lookups(&mut deferred_external, now, &fallback_options.recovery);
+					if retries.is_empty() && extra_download_refs.is_empty() { break; }
+					report.linked_files_unavailable -= extra_download_refs.len();
+					println!("late retry of {} indexed 404s and {} empty external lookups", retries.len(), extra_download_refs.len());
 				}
-				let extra_resolution = resolve_extra_download_jobs(
+				let mut extra_resolution = resolve_extra_download_jobs(
 					&client,
 					&archive_root,
 					&mapper,
@@ -543,6 +592,12 @@ pub async fn download_site(
 				)
 				.await?;
 				extra_download_refs.clear();
+				if late {
+					extra_resolution.redirects.append(&mut deferred_redirects);
+					extra_resolution.external_url_remappings.append(&mut deferred_mappings);
+				} else if !late_pass_started {
+					deferred_external.append(&mut extra_resolution.empty_external);
+				}
 				merge_candidate_remappings(&mut candidate_remappings, extra_resolution.remappings);
 				let wave_external_remappings = extra_resolution.external_url_remappings;
 				if !extra_resolution.jobs.is_empty() {
@@ -561,7 +616,14 @@ pub async fn download_site(
 				}
 				report.linked_files_unavailable += extra_resolution.unavailable;
 
-				for job in extra_resolution.jobs {
+				for (job, retry) in retries.into_iter().map(|job| (job, true))
+					.chain(extra_resolution.jobs.into_iter().map(|job| (job, false))) {
+					let linked = job.max_bytes.is_some();
+					if retry {
+						report.unavailable_snapshots -= 1;
+						report.linked_files_unavailable -= usize::from(linked);
+					}
+					let retry_job = (!late_pass_started).then(|| job.clone());
 					let local_path = job.local_path.clone();
 					let result = download_one(
 						&client,
@@ -583,7 +645,7 @@ pub async fn download_site(
 						}) => {
 							report.downloaded += 1;
 							report.retained_unusable_captures += usize::from(retained_unusable);
-							report.extra_downloads += 1;
+							report.extra_downloads += usize::from(linked);
 							extra_download_refs.extend(refs);
 							if let Some(kind) = rewritten {
 								documents_to_remap.push((local_path.clone(), kind));
@@ -629,8 +691,13 @@ pub async fn download_site(
 						Ok(DownloadStatus::Cancelled) => report.cancelled += 1,
 						Err(error) if is_unavailable_snapshot_error(&error) => {
 							report.unavailable_snapshots += 1;
-							report.linked_files_unavailable += 1;
-							eprintln!("linked file snapshot unavailable: {error:#}");
+							report.linked_files_unavailable += usize::from(linked);
+							if let Some(job) = retry_job
+								&& unavailable_snapshot_error_status(&error) == Some(StatusCode::NOT_FOUND)
+							{
+								deferred_not_found_jobs.push((job, Instant::now()));
+							}
+							eprintln!("snapshot unavailable: {error:#}");
 						}
 						Err(error) => {
 							report.failed += 1;
@@ -654,13 +721,22 @@ pub async fn download_site(
 						);
 						report.aliases_created += redirect_aliases;
 					}
+					if !late_pass_started && redirect_aliases < extra_resolution.redirects.len() {
+						deferred_redirects.extend(extra_resolution.redirects);
+					}
 				}
 
 				for (external_key, local_path) in wave_external_remappings {
 					if has_non_empty_file(&options.output_dir.join(&local_path)).await? {
+						if late {
+							known_paths.insert(external_key.clone(), local_path.clone());
+						}
 						candidate_external_remappings.insert(external_key, local_path);
 					} else {
 						known_paths.remove(&external_key);
+						if !late_pass_started {
+							deferred_mappings.push((external_key, local_path));
+						}
 					}
 				}
 			}
@@ -1649,6 +1725,9 @@ struct ExtraDownloadResolution {
     redirects: Vec<PendingArchivedRedirect>,
     remappings: Vec<(PathBuf, PathBuf)>,
     external_url_remappings: Vec<(String, PathBuf)>,
+    /// An unrelated host has no primary index in this crawl. Retry only empty
+    /// responses, never a known oversized, HTML or permanently unavailable file.
+    empty_external: Vec<(EmptyExternalLookup, Instant)>,
     unavailable: usize,
 }
 
@@ -2080,6 +2159,10 @@ async fn resolve_extra_download_jobs(
             }
             ExtraDownloadOutcome::Unavailable => {
                 resolution.unavailable += 1;
+            }
+            ExtraDownloadOutcome::EmptyExternal(cache_keys) => {
+                resolution.unavailable += 1;
+                resolution.empty_external.push((EmptyExternalLookup { reference, cache_keys }, Instant::now()));
             }
         }
     }
@@ -3185,6 +3268,7 @@ enum ExtraDownloadOutcome {
         target_local_path: PathBuf,
     },
     Unavailable,
+    EmptyExternal(Vec<String>),
 }
 
 async fn find_extra_download_record(
@@ -3202,7 +3286,7 @@ async fn find_extra_download_record(
     visited.insert(normalize_lookup_url(reference));
 
     let allow_html = !is_external_asset;
-    let (direct, redirects) = query_extra_download_candidates(
+    let (direct, redirects, empty_keys) = query_extra_download_candidates(
         client,
         archive_root,
         fallback_options,
@@ -3213,6 +3297,9 @@ async fn find_extra_download_record(
     .await?;
     if let Some(record) = direct {
         return Ok(ExtraDownloadOutcome::Direct(record));
+    }
+    if is_external_asset && !empty_keys.is_empty() {
+        return Ok(ExtraDownloadOutcome::EmptyExternal(empty_keys));
     }
 
     for first_redirect in redirects {
@@ -3247,9 +3334,11 @@ async fn query_extra_download_candidates(
     reference: &str,
     max_bytes: u64,
     allow_html: bool,
-) -> Result<(Option<CdxRecord>, Vec<CdxRecord>)> {
+) -> Result<(Option<CdxRecord>, Vec<CdxRecord>, Vec<String>)> {
     let mut redirect_candidates = Vec::new();
     let mut seen_redirects = HashSet::new();
+    let mut empty_keys = Vec::new();
+    let mut any_records = false;
 
     for target in extra_download_capture_targets(reference) {
         let mut query = CdxQuery::new(
@@ -3270,13 +3359,18 @@ async fn query_extra_download_candidates(
                 continue;
             }
         };
+        if !records.is_empty() {
+            any_records = true;
+        } else if !allow_html {
+            empty_keys.push(recovery_key(&query)?);
+        }
 
         for record in &records {
             if record.status_code == 200
                 && (allow_html || !is_html_mimetype(&record.mimetype))
                 && extra_download_record_fits_limit(record, max_bytes)
             {
-                return Ok((Some(record.clone()), Vec::new()));
+                return Ok((Some(record.clone()), Vec::new(), Vec::new()));
             }
         }
         for record in records {
@@ -3288,7 +3382,8 @@ async fn query_extra_download_candidates(
         }
     }
 
-    Ok((None, redirect_candidates))
+    if any_records { empty_keys.clear(); }
+    Ok((None, redirect_candidates, empty_keys))
 }
 
 async fn follow_archived_redirect_chain(
@@ -3338,7 +3433,7 @@ async fn follow_archived_redirect_chain(
             return Ok(None);
         }
 
-        let (direct, next_redirects) = query_extra_download_candidates(
+        let (direct, next_redirects, _) = query_extra_download_candidates(
             client,
             archive_root,
             fallback_options,
@@ -5186,6 +5281,63 @@ pub fn build_client(
 mod tests {
     use super::*;
     use reqwest::header::HeaderValue;
+
+    /// The first retry pass must leave young failures available for a long crawl,
+    /// without sleeping or retrying a completed job a second time.
+    #[test]
+    fn late_retry_keeps_recent_failures_until_their_deadline() {
+        let start = Instant::now();
+        let deadline = start + DEFERRED_NOT_FOUND_RETRY_MIN_ELAPSED;
+        let mut queue = vec![("old", start), ("recent", deadline)];
+        assert!(ready_retries(&mut queue, start).is_empty());
+        assert_eq!(ready_retries(&mut queue, deadline), ["old"]);
+        assert_eq!(ready_retries(&mut queue, deadline + DEFERRED_NOT_FOUND_RETRY_MIN_ELAPSED), ["recent"]);
+        assert!(queue.is_empty());
+    }
+
+    /// Simulate a long crawl without sleeping. A transiently empty external
+    /// index can recover while a still-valid size rejection stays cached.
+    #[tokio::test]
+    async fn late_lookup_reopens_only_empty_external_results() {
+        use wiremock::matchers::{path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let archive = Url::parse(&server.uri()).unwrap();
+        let image = "https://media.test/art.gif";
+        let large = "https://media.test/poster.png";
+        Mock::given(path("/cdx/search/cdx")).and(query_param("url", image))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .up_to_n_times(1).expect(1).mount(&server).await;
+        for (url, size) in [(image, 32), (large, 8000)] {
+            Mock::given(path("/cdx/search/cdx")).and(query_param("url", url))
+                .respond_with(ResponseTemplate::new(200).set_body_string(
+                    format!("20150505000000 {url} image/gif 200 IMAGE {size}\n")))
+                .expect(1).mount(&server).await;
+        }
+        let client = build_client("lookup-test", Duration::from_secs(5), Vec::new()).unwrap();
+        let mapper = SiteMapper::new("example.net").unwrap();
+        let fallback = FallbackOptions {
+            from: None, to: None, strategy: SnapshotStrategy::Latest,
+            recovery: Arc::new(RecoveryState::default()),
+            originals_by_path: HashMap::new(), candidates_by_path: HashMap::new(),
+        };
+        let mut paths = HashMap::new();
+        let mut seen = HashSet::new();
+        let cancel = CancellationFlag::new();
+        let urls = HashSet::from([image.to_owned(), large.to_owned()]);
+        let mut first = resolve_extra_download_jobs(&client, &archive, &mapper, &fallback,
+            &urls, &mut paths, &mut seen, 256, &cancel).await.unwrap();
+        assert_eq!(first.unavailable, 2);
+        let later = Instant::now() + DEFERRED_NOT_FOUND_RETRY_MIN_ELAPSED;
+        let pending = reopen_external_lookups(&mut first.empty_external, later, &fallback.recovery);
+        assert_eq!(pending, HashSet::from([image.to_owned()]));
+        assert!(reopen_external_lookups(&mut first.empty_external, later, &fallback.recovery).is_empty());
+        let retry = resolve_extra_download_jobs(&client, &archive, &mapper, &fallback,
+            &pending, &mut paths, &mut seen, 256, &cancel).await.unwrap();
+        assert_eq!(retry.jobs.len(), 1);
+        assert_eq!(retry.jobs[0].record.original, image);
+        assert_eq!(paths[image], PathBuf::from("_hosts/media.test/art.gif"));
+    }
 
 	/// Distinct replay originals can share a local path without sharing availability.
 	#[test]

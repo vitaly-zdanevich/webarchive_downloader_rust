@@ -223,8 +223,9 @@ Resume uses local references and the journal without replaying healthy files.
 An interrupted final journal entry is ignored with a warning; earlier
 successful entries remain usable.
 
-Exact CDX responses are reused across recovery passes within one run. Empty
-results are not persisted between runs, and CDX failures are never cached as
+Exact CDX responses are reused across recovery passes within one run. A long
+crawl can recheck an empty external asset lookup once after linked discovery.
+Empty results expire between runs, and CDX failures are never cached as
 missing content. Forum error detection uses structured message containers and
 does not treat quotations inside discussions as missing-content pages. Missing
 directory-index links can reuse a usable sibling `index.htm`, without replacing
@@ -422,6 +423,11 @@ mention the same domain and pass the content checks.
 If a selected replay returns 404, 410, or 451 even though CDX listed it as a
 successful capture, the downloader tries alternate captures of the same URL.
 This applies to buffered pages and streamed files.
+When linked discovery finishes, one late pass revisits indexed 404s and empty
+external resource lookups that are at least a minute old. The downloader never
+waits just to make a retry eligible. Recovered pages can contribute additional
+links, and successful downloads update the original referring documents.
+The late pass excludes 410 and 451 responses.
 If no usable replay remains during static-asset recovery, the asset is reported
 as unavailable and recovery continues, including when fetching an alias source.
 Both normal downloads and `--repair-output` still reach validation and the final

@@ -155,6 +155,14 @@ impl RecoveryState {
 		self.0.lock().unwrap_or_else(|poison| poison.into_inner()).lookups.get(key).cloned()
 	}
 
+	/// Recheck an old negative result without evicting a later successful lookup.
+	pub fn forget_empty_lookup(&self, key: &str) {
+		let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+		if state.lookups.get(key).is_some_and(Vec::is_empty) {
+			state.lookups.remove(key);
+		}
+	}
+
 	/// Caches a successful response, including a genuinely empty result, for this run only.
 	pub fn remember_lookup(&self, key: String, records: Vec<CdxRecord>) {
 		self.0.lock().unwrap_or_else(|poison| poison.into_inner()).lookups.insert(key, records);
