@@ -9,7 +9,7 @@ use url::Url;
 use webarchive_downloader_rust::DEFAULT_USER_AGENT;
 use webarchive_downloader_rust::cdx::{CdxQuery, MatchType, SnapshotStrategy};
 use webarchive_downloader_rust::downloader::{
-    CancellationFlag, DownloadOptions, RepairOptions, build_client, download_site, list_records,
+    CancellationFlag, DownloadOptions, PreservationOptions, RepairOptions, build_client, download_site_with_preservation, list_records,
     repair_local_links, repair_output_dir,
 };
 use webarchive_downloader_rust::link_validation::validate_local_links;
@@ -77,6 +77,10 @@ struct Cli {
     /// Keep archived links as-is instead of rewriting internal HTML/CSS links to local paths.
     #[arg(long)]
     no_rewrite: bool,
+
+    /// Reuse verified original Wayback captures between builds, outside the output tree.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["list", "repair_output", "repair_local_links", "validate_only"])]
+    capture_cache: Option<PathBuf>,
 
     /// Omit the Wayback Machine snapshot URL comment normally inserted at the top of rewritten HTML pages.
     #[arg(long)]
@@ -230,7 +234,7 @@ async fn run(started_at: Instant) -> Result<ExitCode> {
         return Ok(exit_code);
     }
 
-    let report = download_site(
+    let report = download_site_with_preservation(
         client,
         mapper,
         query,
@@ -244,6 +248,9 @@ async fn run(started_at: Instant) -> Result<ExitCode> {
             extra_download_max_bytes,
             validate_links: !cli.no_validate_links,
             cancellation: cancellation.clone(),
+        },
+        PreservationOptions {
+            capture_cache: cli.capture_cache,
         },
     )
     .await

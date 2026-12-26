@@ -187,6 +187,19 @@ existing nonempty file. Failed transfers also leave the existing file intact.
 
 ### Public static hosting
 
+```sh
+webarchive-downloader-rust example.org --output public \
+    --capture-cache ../wayback-captures
+```
+
+- `--capture-cache DIR` stores verified, complete Wayback responses in a private
+  directory outside the publication tree. Reuse that directory across fresh
+  downloads. The key includes the archive replay URL, exact original URL,
+  timestamp and indexed digest. The downloader checks stored bytes and passes
+  each hit through normal decoding, validation and rewriting. Damaged entries
+  are fetched again. Captures without a usable CDX digest and partial responses
+  are excluded. Discovery still requires Wayback and the cache cannot supply
+  records missing from the current index.
 - Directory URLs with a known non-HTML type keep the matching extension.
   For example, a captured RSS feed at `/rss/` becomes `rss/index.xml` and
   incoming links point to that file.
@@ -218,9 +231,10 @@ capture timestamps, raw outgoing references, and failure reasons. Local alias
 substitutions (topic, directory-index, and static-asset aliases) are recorded
 separately in `.wayback-state/aliases.jsonl` with target path, source path,
 matching rule, and referring page so every non-exact file remains auditable.
-Keep `.wayback-state/` with the archive: local query hashes cannot reconstruct
-their original URLs. It is recovery metadata, not a backup of file contents or
-a complete capture inventory.
+Keep `.wayback-state/` privately alongside the archive. Exclude it from the public
+deployment because it includes original references and script sources. Local
+query hashes cannot reconstruct the original URLs. Use the separate capture
+cache to retain verified response bodies.
 Original references are retained even when linked downloads are disabled.
 Successful streamed downloads also record the original URL, timestamp, and CDX
 digest of the capture that supplied the published file, including a fallback.
@@ -298,6 +312,7 @@ Useful options:
 --overwrite
 --recover-existing
 --no-rewrite
+--capture-cache DIR
 --no-wayback-comment
 --no-validate-links
 --strict-validate-links

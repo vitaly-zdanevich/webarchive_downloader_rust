@@ -2440,6 +2440,7 @@ dependencies = [
  "encoding_rs",
  "futures-util",
  "html-escape",
+ "http",
  "lol_html",
  "mime",
  "object",

@@ -17,6 +17,8 @@ const MAX_SSH_RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
 #[derive(Clone)]
 pub struct WaybackClient {
     inner: Arc<WaybackClientInner>,
+    /// Optional verified replay store scoped to this download.
+    pub(crate) cache: Option<crate::capture_cache::CaptureCache>,
 }
 
 #[derive(Clone)]
@@ -47,6 +49,7 @@ impl WaybackClient {
             .collect::<Result<Vec<_>>>()?;
 
         Ok(Self {
+            cache: None,
             inner: Arc::new(WaybackClientInner {
                 direct,
                 active: Mutex::new(ActiveWaybackClient::Direct),
@@ -473,6 +476,7 @@ mod tests {
         )
         .unwrap();
         let client = WaybackClient {
+            cache: None,
             inner: Arc::new(WaybackClientInner {
                 direct: direct.clone(),
                 active: Mutex::new(ActiveWaybackClient::Ssh {

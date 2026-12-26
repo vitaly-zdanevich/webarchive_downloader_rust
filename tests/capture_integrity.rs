@@ -604,3 +604,56 @@ async fn rechecks_exact_digest_once_and_discovers_new_dependencies() {
     assert_eq!(std::fs::read(out.path().join("recovered.png")).unwrap(), b"png");
     assert!(!out.path().join("broken.dat").exists());
 }
+
+/// The second build uses the same original responses, even for HTTP-compressed entities.
+/// It can opt out of presentation changes without inheriting rewritten bytes from the first.
+#[tokio::test]
+async fn cached_fresh_build_preserves_raw_captures_and_feed_types() {
+    let server = MockServer::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("private");
+    let home = r#"<!doctype html><html><head><link rel="alternate" href="/rss/" type="application/rss+xml"></head>
+        <body><script src="/app.js"></script><script>ga('send','pageview');localNav();</script>
+        <iframe src="https://social.test/box"></iframe><img src="//counter.yadro.ru/hit">
+        <img src="/album.jpg"><form action="/remote"><button>Send</button></form></body></html>"#;
+    let js = "function localNav(){};function keepalive(){img.src='/ajax/service/ping?t='+Date.now();}";
+    let mut rows = String::new();
+    for (file, mime, content) in [
+        ("", "text/html", home),
+        ("orphan.html", "text/html", "<title>Lost article</title>"),
+        ("app.js", "application/javascript", js),
+        ("rss/", "application/rss+xml", "<rss version='2.0'></rss>"),
+        ("album.jpg", "image/jpeg", "image bytes"),
+    ] {
+        let original = format!("http://example.com/{file}");
+        let encoded = encode_http_body("gzip", content.as_bytes()).await;
+        let indexed = if file == "app.js" { content.as_bytes() } else { &encoded };
+        rows.push_str(&format!("{NEW} {original} {mime} 200 {} -\n", sha1(indexed)));
+        Mock::given(path(format!("/web/{NEW}id_/{original}")))
+            .respond_with(ResponseTemplate::new(200).insert_header("content-encoding", "gzip")
+                .insert_header("content-type", mime).set_body_bytes(encoded))
+            .up_to_n_times(1).expect(1).mount(&server).await;
+    }
+    Mock::given(path("/cdx/search/cdx")).and(query_param("url", "example.com"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(rows)).expect(2).mount(&server).await;
+    for (name, option) in [("public", None), ("raw", Some("--no-rewrite"))] {
+        let output = root.path().join(name);
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_webarchive-downloader-rust"))
+            .args(["example.com", "--archive-root", &server.uri(), "--max-extra-download-size-mib", "0"])
+            .args(option).arg("--capture-cache")
+            .arg(&cache).arg("--output").arg(&output).output().unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
+        if name != "public" { assert_eq!(stdout.matches("verified cache hit").count(), 5, "{stdout}"); }
+        let html = std::fs::read_to_string(output.join("index.html")).unwrap();
+        let script = std::fs::read_to_string(output.join("app.js")).unwrap();
+        assert_eq!(std::fs::read(output.join("album.jpg")).unwrap(), b"image bytes");
+        assert_eq!(std::fs::read(output.join("rss/index.xml")).unwrap(), b"<rss version='2.0'></rss>");
+        if name == "raw" {
+            assert_eq!(html, home);
+            assert_eq!(script, js);
+        } else {
+            assert!(html.contains("rss/index.xml") && html.contains("localNav()"), "{html}");
+        }
+    }
+}

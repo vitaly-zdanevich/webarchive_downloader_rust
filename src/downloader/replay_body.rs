@@ -10,6 +10,7 @@ use reqwest::{Response, StatusCode, header::CONTENT_ENCODING};
 use tokio::io::{AsyncBufRead, BufReader};
 use tokio_util::io::{ReaderStream, StreamReader};
 
+use crate::capture_cache::{Entry, Pending};
 use crate::integrity::{InvalidPayload, PayloadDigest, verify_length};
 
 /// HTTP codings supported by the replay client, in the order the origin applied them.
@@ -56,6 +57,7 @@ pub(super) struct ReplayBody {
     decoded: Representation,
     length: Option<u64>,
     partial: bool,
+    cache: Option<Pending>,
 }
 
 impl ReplayBody {
@@ -64,7 +66,8 @@ impl ReplayBody {
         response: &Response,
         length: Option<u64>,
         digest: &str,
-    ) -> Result<Self, InvalidPayload> {
+        entry: Option<Entry>,
+    ) -> Result<Self> {
         let mut codings = Vec::new();
         for header in response.headers().get_all(CONTENT_ENCODING) {
             let value = header
@@ -79,7 +82,8 @@ impl ReplayBody {
                     _ => {
                         return Err(InvalidPayload::Content(format!(
                             "unsupported replay Content-Encoding: {coding}"
-                        )));
+                        ))
+                        .into());
                     }
                 }
             }
@@ -89,6 +93,10 @@ impl ReplayBody {
             codings,
             decoded: Representation::new(digest),
             length,
+            cache: entry
+                .map(|entry| entry.begin(response))
+                .transpose()?
+                .flatten(),
             partial: response.status() == StatusCode::PARTIAL_CONTENT,
         })
     }
@@ -104,7 +112,15 @@ impl ReplayBody {
 
     /// Hashes bytes on both sides of decompression using bounded buffers and a single HTTP request.
     pub fn stream(&mut self, response: Response) -> BoxStream<'_, Result<Bytes>> {
-        let raw = response.bytes_stream();
+        let cache = &mut self.cache;
+        let raw = response.bytes_stream().inspect_ok(move |chunk| {
+            if let Some(pending) = cache
+                && let Err(err) = pending.append(chunk)
+            {
+                eprintln!("could not write capture cache entry: {err}");
+                *cache = None;
+            }
+        });
         let stream = if let Some(encoded) = &mut self.encoded {
             let wire = raw
                 .inspect_ok(|chunk| encoded.update(chunk))
@@ -149,7 +165,7 @@ impl ReplayBody {
     }
 
     /// A complete HTTP range always describes the wire bytes. Origin metadata may match either representation.
-    pub fn verify(self) -> Result<(), InvalidPayload> {
+    pub fn verify(self) -> Result<Option<Pending>, InvalidPayload> {
         let length = if self.partial {
             let wire = self.encoded.as_ref().unwrap_or(&self.decoded);
             verify_length(self.length, wire.length)?;
@@ -159,15 +175,15 @@ impl ReplayBody {
         };
         let decoded = self.decoded.verify(length);
         if decoded.is_ok() {
-            return Ok(());
+            return Ok(self.cache);
         }
         if let Some(encoded) = self.encoded {
             match encoded.verify(length) {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(self.cache),
                 Err(mismatch @ InvalidPayload::DigestMismatch { .. }) => return Err(mismatch),
                 Err(_) => {}
             }
         }
-        decoded
+        decoded.map(|_| self.cache)
     }
 }

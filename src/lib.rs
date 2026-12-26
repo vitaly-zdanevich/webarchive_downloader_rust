@@ -1,4 +1,5 @@
 pub mod alias_repair;
+mod capture_cache;
 pub mod cdx;
 mod css_refs;
 pub mod download_refs;

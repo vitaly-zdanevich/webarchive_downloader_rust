@@ -319,12 +319,35 @@ fn reopen_external_lookups(
     }).collect()
 }
 
+/// Optional features of a fresh static build.
+#[derive(Clone, Debug, Default)]
+pub struct PreservationOptions {
+    /// Store verified original replay bytes outside the public directory.
+    pub capture_cache: Option<PathBuf>,
+}
+
+/// Download a site with the default public static presentation settings.
 pub async fn download_site(
     client: WaybackClient,
     mapper: SiteMapper,
     query: CdxQuery,
     options: DownloadOptions,
 ) -> Result<DownloadReport> {
+    download_site_with_preservation(client, mapper, query, options, PreservationOptions::default()).await
+}
+
+/// Build a site, optionally retaining exact source captures for future independent builds.
+pub async fn download_site_with_preservation(
+    mut client: WaybackClient,
+    mapper: SiteMapper,
+    query: CdxQuery,
+    options: DownloadOptions,
+    preservation: PreservationOptions,
+) -> Result<DownloadReport> {
+    if let Some(directory) = &preservation.capture_cache {
+        fs::create_dir_all(&options.output_dir).await?;
+        client.cache = Some(crate::capture_cache::CaptureCache::open(directory, &options.output_dir)?);
+    }
     let mut records = fetch_latest_records(&client, &query).await?;
     let discovered = records.len();
     let skipped_archive_noise = filter_archive_noise(&mut records);
@@ -3727,14 +3750,14 @@ async fn fetch_record_bytes(
         )
         .await
         {
-            Ok(SnapshotResponseAttempt::Ready { response, length }) => {
+            Ok(SnapshotResponseAttempt::Ready { response, length, entry }) => {
 				let content_type = response
 					.headers()
 					.get("x-archive-orig-content-type")
 					.or_else(|| response.headers().get(reqwest::header::CONTENT_TYPE))
 					.and_then(|value| value.to_str().ok())
 					.map(str::to_owned);
-                let mut replay = ReplayBody::new(&response, length, &record.digest)?;
+                let mut replay = ReplayBody::new(&response, length, &record.digest, entry)?;
                 let collected = replay.stream(response)
                     .try_fold(Vec::new(), |mut bytes, chunk| async move {
                         bytes.extend_from_slice(&chunk);
@@ -3744,7 +3767,9 @@ async fn fetch_record_bytes(
                     .with_context(|| format!("failed to read {}", record.original));
                 match collected {
                     Ok(bytes) => {
-                        replay.verify().with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
+                        if let Some(pending) = replay.verify().with_context(|| format!("verifying {} at {}", record.original, record.timestamp))? {
+                            pending.commit()?;
+                        }
                         return Ok(SnapshotBody { bytes, content_type });
                     }
                     Err(error) if is_retryable_snapshot_error(&error) => {
@@ -3894,7 +3919,7 @@ async fn fetch_record_bytes_with_alternate_capture(
 }
 
 enum SnapshotResponseAttempt {
-    Ready { response: Response, length: Option<u64> },
+    Ready { response: Response, length: Option<u64>, entry: Option<crate::capture_cache::Entry> },
     RetryStatus {
         status: StatusCode,
         headers: HeaderMap,
@@ -3987,10 +4012,11 @@ async fn download_streamed_capture(
             Err(error) => Err(error.into()),
         };
         let result = match response {
-            Ok(SnapshotResponseAttempt::Ready { response, length }) => {
+            Ok(SnapshotResponseAttempt::Ready { response, length, entry }) => {
                 stream_response_to_file(
                     response,
                     length,
+                    entry,
                     &destination,
                     &current,
                     &target,
@@ -4368,6 +4394,12 @@ async fn fetch_snapshot_response_once(
     not_found_retries: usize,
     max_not_found_retries: usize,
 ) -> Result<SnapshotResponseAttempt> {
+    let entry = client.cache.as_ref().and_then(|cache| cache.entry(snapshot_url, record));
+    if let Some(cache) = &entry && let Some(response) = cache.load().await {
+        let length = replay_length(response.status(), response.headers())?;
+        println!("verified cache hit: {} at {}", record.original, record.timestamp);
+        return Ok(SnapshotResponseAttempt::Ready { response, length, entry: None });
+    }
     let response = client
         .get_replay(snapshot_url.clone())
         .send()
@@ -4402,7 +4434,7 @@ async fn fetch_snapshot_response_once(
         .with_context(|| format!("Wayback returned an error for {}", record.original))?;
     let length = replay_length(status, response.headers())
         .with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
-    Ok(SnapshotResponseAttempt::Ready { response, length })
+    Ok(SnapshotResponseAttempt::Ready { response, length, entry })
 }
 
 async fn retry_snapshot_after_status(
@@ -4983,6 +5015,7 @@ fn looks_like_html_document_prefix(bytes: &[u8]) -> bool {
 async fn stream_response_to_file(
     response: reqwest::Response,
     length: Option<u64>,
+    entry: Option<crate::capture_cache::Entry>,
     destination: &Path,
     record: &CdxRecord,
     target: &StreamTarget<'_>,
@@ -4996,7 +5029,7 @@ async fn stream_response_to_file(
     if target.reject_html && is_html_content_type_header(response_content_type.as_deref()) {
         return Ok(StreamedOutcome::Published(LimitedDownloadOutcome::RejectedHtml));
     }
-    let mut replay = ReplayBody::new(&response, length, &record.digest)?;
+    let mut replay = ReplayBody::new(&response, length, &record.digest, entry)?;
     let response_content_length = replay.decoded_content_length(&response);
     if response_content_length.is_some_and(|length| length > target.max_bytes) {
         return Ok(StreamedOutcome::Published(
@@ -5056,36 +5089,40 @@ async fn stream_response_to_file(
     drop(stream);
     file.flush().await?;
     drop(file);
-    if let Err(mismatch) = replay.verify() {
-        let context = format!("verifying {} at {}", record.original, record.timestamp);
-        let content_type_compatible = response_content_type.as_deref().is_none_or(|ct| {
-            let base = ct
-                .split_once(';')
-                .map_or(ct, |(base, _)| base)
-                .trim()
-                .to_ascii_lowercase();
-            base.starts_with("image/") || base == "application/octet-stream"
-        });
-        if matches!(mismatch, InvalidPayload::DigestMismatch { .. })
-            && length == Some(written)
-            && response_content_length.is_none_or(|cl| cl == written)
-            && content_type_compatible
-            && verify_complete_image(&temporary, &record.mimetype).await?
-        {
-            return Ok(StreamedOutcome::VerifiedImageDigestMismatch(
-                VerifiedImageFallback {
-                    record: record.clone(),
-                    temporary,
-                    mismatch,
-                    context,
-                },
-            ));
+    let pending = match replay.verify() {
+        Ok(pending) => pending,
+        Err(mismatch) => {
+            let context = format!("verifying {} at {}", record.original, record.timestamp);
+            let content_type_compatible = response_content_type.as_deref().is_none_or(|ct| {
+                let base = ct
+                    .split_once(';')
+                    .map_or(ct, |(base, _)| base)
+                    .trim()
+                    .to_ascii_lowercase();
+                base.starts_with("image/") || base == "application/octet-stream"
+            });
+            if matches!(mismatch, InvalidPayload::DigestMismatch { .. })
+                && length == Some(written)
+                && response_content_length.is_none_or(|cl| cl == written)
+                && content_type_compatible
+                && verify_complete_image(&temporary, &record.mimetype).await?
+            {
+                return Ok(StreamedOutcome::VerifiedImageDigestMismatch(
+                    VerifiedImageFallback {
+                        record: record.clone(),
+                        temporary,
+                        mismatch,
+                        context,
+                    },
+                ));
+            }
+            return Err(anyhow::Error::from(mismatch).context(context));
         }
-        return Err(anyhow::Error::from(mismatch).context(context));
-    }
+    };
     verify_file_structure(&temporary, destination)
         .await
         .with_context(|| format!("verifying {} at {}", record.original, record.timestamp))?;
+    if let Some(pending) = pending { pending.commit()?; }
     fs::create_dir_all(parent).await?;
     temporary
         .persist(destination)
