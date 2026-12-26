@@ -271,6 +271,7 @@ fn is_static_resource_extension(extension: &str) -> bool {
             | "jpe"
             | "jpeg"
             | "jpg"
+            | "jxl"
             | "js"
             | "json"
             | "m4a"

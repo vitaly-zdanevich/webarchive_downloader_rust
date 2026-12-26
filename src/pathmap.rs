@@ -619,6 +619,7 @@ fn extension_for_mimetype(mimetype: &str) -> Option<&'static str> {
         "image/avif" => Some("avif"),
         "image/gif" => Some("gif"),
         "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/jxl" => Some("jxl"),
         "image/png" => Some("png"),
         "image/svg+xml" => Some("svg"),
         "image/webp" => Some("webp"),

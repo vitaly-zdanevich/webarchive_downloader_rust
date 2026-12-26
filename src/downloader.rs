@@ -1,5 +1,7 @@
 mod asset_origins;
 mod failures;
+mod jpeg_xl;
+pub use jpeg_xl::JpegXlReport;
 mod museum;
 pub use museum::POLICY as PUBLIC_VIEW_POLICY;
 mod paging;
@@ -80,6 +82,8 @@ pub struct DownloadOptions {
 
 #[derive(Clone, Debug, Default)]
 pub struct DownloadReport {
+    /// Image-only savings when JPEG XL publishing is enabled.
+    pub jpeg_xl: Option<JpegXlReport>,
     pub discovered: usize,
     pub downloaded: usize,
     pub skipped: usize,
@@ -330,6 +334,8 @@ pub struct PreservationOptions {
     pub no_museum: bool,
     /// Store verified original replay bytes outside the public directory.
     pub capture_cache: Option<PathBuf>,
+    /// Replace JPEGs only when a smaller JPEG XL reconstructs the exact captured bytes.
+    pub jpeg_xl: bool,
     /// Build a separate index of public HTML outside ordinary navigation by default.
     pub index_unreachable: bool,
 }
@@ -339,6 +345,7 @@ impl Default for PreservationOptions {
         Self {
             no_museum: false,
             capture_cache: None,
+            jpeg_xl: true,
             index_unreachable: true,
         }
     }
@@ -389,6 +396,15 @@ pub async fn download_site_with_preservation(
         })?;
     ensure_nojekyll_marker(&options.output_dir).await?;
 
+    let recovery = Arc::new(RecoveryState::open(&options.output_dir)?);
+    let mut images = if options.rewrite_links && preservation.jpeg_xl {
+        let mut images = jpeg_xl::Conversion::open(&options.output_dir)?;
+        images.resume(&mut known_paths, &recovery, options.no_clobber)?;
+        Some(images)
+    } else {
+        None
+    };
+
     let mut jobs = Vec::new();
     let mut seen_paths = HashSet::new();
     let mut duplicate_paths = 0;
@@ -431,7 +447,7 @@ pub async fn download_site_with_preservation(
         from: query.from.clone(),
         to: query.to.clone(),
         strategy: query.strategy,
-		recovery: Arc::new(RecoveryState::open(&options.output_dir)?),
+		recovery,
 		originals_by_path: selected_records_by_path.clone(),
 		candidates_by_path,
     };
@@ -839,6 +855,14 @@ pub async fn download_site_with_preservation(
         }
 
         if !js_discovery_files.is_empty() && !options.cancellation.is_cancelled() {
+            // Render script variants and integrity attributes using the published image URLs.
+            if let Some(images) = &mut images {
+                images.prepare(&mut known_paths, &fallback_options.recovery, &options.cancellation).await?;
+            }
+            if options.cancellation.is_cancelled() {
+                report.cancelled += 1;
+                return Ok(report);
+            }
             let rewritten_js = scripts::rewrite_standalone_scripts(
                 &options.output_dir,
                 &mapper,
@@ -969,12 +993,36 @@ pub async fn download_site_with_preservation(
         }
     }
 
+    if let Some(images) = &mut images && report.cancelled == 0 {
+        // Include JPEGs saved by late static recovery, and update copies made by alias repair.
+        images.prepare(&mut known_paths, &fallback_options.recovery, &options.cancellation).await?;
+        if options.cancellation.is_cancelled() {
+            report.cancelled += 1;
+            return Ok(report);
+        }
+        images.rewrite_documents().await?;
+    }
+
     if preservation.index_unreachable && options.rewrite_links && report.cancelled == 0 {
         unreachable::generate(&options.output_dir, &options.cancellation).await?;
     }
 
+    // Check for remaining uses before retiring any original, even in a build
+    // that omits the optional link report. Reuse this scan for the report.
+    let mut validation = None;
+    if let Some(mut images) = images && report.cancelled == 0 {
+        if images.has_replacements() {
+            validation = Some(crate::link_validation::validate_with_targets(
+                &options.output_dir, &mut |path| images.protect(path),
+            )?);
+        }
+        report.jpeg_xl = Some(images.finish(&options.cancellation)?);
+    }
     if options.validate_links && report.cancelled == 0 {
-        let validation_report = validate_local_links(&options.output_dir)?;
+        let validation_report = match validation {
+            Some(report) => report,
+            None => validate_local_links(&options.output_dir)?,
+        };
         report.local_links_checked = validation_report.checked;
         report.missing_local_links = validation_report.missing.len();
         report.unique_missing_targets = validation_report.unique_missing_targets();
@@ -3295,6 +3343,7 @@ fn is_recoverable_static_asset(path: &Path) -> bool {
             | "jpe"
             | "jpeg"
             | "jpg"
+            | "jxl"
             | "js"
             | "json"
             | "m4a"

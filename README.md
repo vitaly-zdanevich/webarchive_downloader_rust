@@ -40,6 +40,7 @@ This is an early but working Rust CLI. It:
 - skips duplicate session-only URLs and hosting placeholder captures by default
 - streams binary files to disk
 - verifies newly fetched replay bytes against Wayback's indexed SHA-1 when available and retries other captures on a mismatch
+- replaces eligible JPEGs with smaller JPEG XL files after verifying byte-exact reconstruction (disable with `--no-jpeg-xl`)
 - recursively discovers linked pages and resources on related hosts, including pages omitted from the initial CDX result and linked URLs that were only archived as HTTP 3xx redirects to related-host 200 captures
 - rewrites common HTML and CSS links to local relative paths
 - inserts a non-visible HTML comment at the top of rewritten HTML pages with the Wayback Machine snapshot URL (disable with `--no-wayback-comment`)
@@ -235,6 +236,38 @@ webarchive-downloader-rust example.org --output public \
   For example, a captured RSS feed at `/rss/` becomes `rss/index.xml` and
   incoming links point to that file.
 
+### Reversible JPEG XL images
+
+Rewritten downloads use [JPXL](https://github.com/liminalism/JPXL) by default.
+The codec is built into the downloader. For each eligible JPEG, the downloader
+compares the complete JPEG XL file size with the original size. It keeps the
+JPEG on a tie or an increase. A smaller file must reconstruct the original
+JPEG byte for byte, including its metadata, before it can replace the JPEG.
+There is no second lossy compression step.
+
+For example, `photos/pic.jpg` becomes `photos/pic.jpg.jxl`. The downloader
+updates recognized local HTML, CSS and JavaScript references before removing
+the original. It keeps the JPEG if a recognized link still uses it. The
+download report counts the images replaced and the bytes saved in those images.
+The private `.wayback-state/jpeg-xl.json` file records hashes for resuming.
+The optional capture cache always retains original replay data.
+
+Visitors need [JPEG XL browser support](https://caniuse.com/jpegxl) for
+converted images. To keep JPEGs, use a fresh output directory and run
+
+```sh
+webarchive-downloader-rust example.com --no-jpeg-xl --output public-jpeg
+```
+
+`--no-rewrite` also keeps the original files. The downloader skips unsupported
+JPEGs, occupied output names, files over 64 MiB and images over 33,554,432
+pixels. It keeps extensions used in common computed gallery URLs such as
+`id + '.jpg'`. Arbitrary runtime paths can still escape detection, so test
+interactive galleries before publishing.
+
+To recover a JPEG independently with [libjxl](https://github.com/libjxl/libjxl),
+run `djxl photos/pic.jpg.jxl recovered.jpg`.
+
 ### Maximum Content Recovery
 
 To include indexed subdomains and recursively follow archived links without a
@@ -344,6 +377,7 @@ Useful options:
 --recover-existing
 --no-rewrite
 --no-museum
+--no-jpeg-xl
 --capture-cache DIR
 --no-index-unreachable
 --no-wayback-comment

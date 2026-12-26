@@ -747,6 +747,11 @@ pub(crate) fn remap_local_html_paths(
 			attr_rewriter!("frame[src]", "src", remapper_ref, ReferenceKind::Document),
 			attr_rewriter!("iframe[src]", "src", remapper_ref, ReferenceKind::Document),
 			attr_rewriter!("img[src]", "src", remapper_ref, ReferenceKind::Resource),
+			attr_rewriter!("image[href]", "href", remapper_ref, ReferenceKind::Resource),
+			attr_rewriter!("image[xlink\\:href]", "xlink:href", remapper_ref, ReferenceKind::Resource),
+			attr_rewriter!("img[data-src], source[data-src]", "data-src", remapper_ref, ReferenceKind::Resource),
+			attr_rewriter!("img[data-original]", "data-original", remapper_ref, ReferenceKind::Resource),
+			attr_rewriter!("meta[property='og:image'], meta[name='twitter:image']", "content", remapper_ref, ReferenceKind::Resource),
 			attr_rewriter!("input[src]", "src", remapper_ref, ReferenceKind::Resource),
 			element!("link[href]", move |element| {
 				let kind = link_reference_kind(element);
@@ -770,6 +775,14 @@ pub(crate) fn remap_local_html_paths(
 			guarded_attr_rewriter!("param[value]", "value", remapper_ref, ReferenceKind::Resource),
 			element!("*[srcset]", move |element| {
 				rewrite_attr_srcset(element, "srcset", remapper_ref);
+				Ok(())
+			}),
+			element!("img[data-srcset], source[data-srcset]", move |element| {
+				rewrite_attr_srcset(element, "data-srcset", remapper_ref);
+				Ok(())
+			}),
+			element!("link[imagesrcset]", move |element| {
+				rewrite_attr_srcset(element, "imagesrcset", remapper_ref);
 				Ok(())
 			}),
 			element!("applet[archive]", move |element| {
@@ -923,8 +936,26 @@ fn rewrite_attr_url<R: ReferenceRewriter>(
     match rewriter.rewrite_reference(&value, kind) {
         Some(UrlRewrite::Rewrite(rewritten)) => {
             set_decoded_attribute(element, attr, &rewritten).ok();
+            update_jpeg_type(element, &rewritten);
         }
         None => {}
+    }
+}
+
+/// Keep MIME hints consistent with the selected image. A mixed srcset can no
+/// longer declare a single type, so let the browser use the resource type.
+fn update_jpeg_type(element: &mut Element<'_, '_>, value: &str) {
+    if !value.contains(".jxl") || !decoded_attribute(element, "type")
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("image/jpeg"))
+    {
+        return;
+    }
+    let mut candidates = value.split(',').filter_map(|part| part.split_ascii_whitespace().next());
+    let is_jxl = |url: &str| strip_query_and_fragment(url).ends_with(".jxl");
+    if candidates.clone().all(is_jxl) {
+        element.set_attribute("type", "image/jxl").ok();
+    } else if candidates.any(is_jxl) {
+        element.remove_attribute("type");
     }
 }
 
@@ -967,6 +998,7 @@ fn rewrite_attr_srcset<R: ReferenceRewriter>(
         element.remove_attribute(attr);
     } else {
         set_decoded_attribute(element, attr, &rewritten).ok();
+        update_jpeg_type(element, &rewritten);
     }
 }
 
@@ -1383,8 +1415,10 @@ fn is_common_reference_extension(extension: &str) -> bool {
             | "html"
             | "ico"
             | "jar"
+            | "jpe"
             | "jpeg"
             | "jpg"
+            | "jxl"
             | "js"
             | "mid"
             | "midi"

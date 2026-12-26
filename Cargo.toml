@@ -17,6 +17,8 @@ encoding_rs = "0.8"
 futures-util = "0.3"
 html-escape = "0.2"
 http = "1"
+jpxl-decode = "0.5"
+jpxl-encode = { version = "0.5", default-features = false }
 lol_html = "2.2"
 mime = "0.3"
 object = { version = "0.41", default-features = false, features = ["read_core", "pe", "std"] }

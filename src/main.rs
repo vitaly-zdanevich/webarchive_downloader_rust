@@ -86,6 +86,16 @@ struct Cli {
     #[arg(long, value_name = "DIR", conflicts_with_all = ["list", "repair_output", "repair_local_links", "validate_only"])]
     capture_cache: Option<PathBuf>,
 
+    /// Keep JPEGs for older browsers. By default smaller, byte-reversible JPEG XL files replace them.
+    #[arg(long = "no-jpeg-xl", action = clap::ArgAction::SetFalse,
+        conflicts_with_all = ["list", "repair_output", "repair_local_links", "validate_only"])]
+    jpeg_xl: bool,
+
+    /// Allow commands to request the default conversion explicitly.
+    #[arg(long = "jpeg-xl", hide = true,
+        conflicts_with_all = ["jpeg_xl", "no_rewrite", "list", "repair_output", "repair_local_links", "validate_only"])]
+    explicit_jpeg_xl: bool,
+
     /// Skip the default unreachable.html index of pages outside homepage navigation.
     #[arg(long = "no-index-unreachable", action = clap::ArgAction::SetFalse,
         conflicts_with_all = ["list", "repair_output", "repair_local_links", "validate_only"])]
@@ -266,6 +276,7 @@ async fn run(started_at: Instant) -> Result<ExitCode> {
         PreservationOptions {
             no_museum: cli.no_museum,
             capture_cache: cli.capture_cache,
+            jpeg_xl: cli.jpeg_xl,
             index_unreachable: cli.index_unreachable,
         },
     )
@@ -439,6 +450,10 @@ fn print_download_report(report: &webarchive_downloader_rust::downloader::Downlo
     println!("  unavailable snapshots: {}", report.unavailable_snapshots);
     println!("  retained unusable captures: {}", report.retained_unusable_captures);
     println!("  linked files downloaded: {}", report.extra_downloads);
+    if let Some(images) = &report.jpeg_xl {
+        println!("  JPEG XL: {} replaced, {} kept, {} bytes saved in images",
+            images.replaced, images.kept, images.bytes_saved);
+    }
     println!(
         "  linked files unavailable: {}",
         report.linked_files_unavailable
@@ -534,6 +549,21 @@ fn format_elapsed_time(duration: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CLI and library agree on conversion by default for rewritten downloads.
+    #[test]
+    fn jpeg_xl_is_enabled_unless_disabled() {
+        assert!(PreservationOptions::default().jpeg_xl);
+        let parse = |args: &[&str]| Cli::try_parse_from(
+            ["webarchive-downloader-rust", "example.com"].into_iter().chain(args.iter().copied())
+        );
+        assert!(parse(&[]).unwrap().jpeg_xl);
+        assert!(!parse(&["--no-jpeg-xl"]).unwrap().jpeg_xl);
+        assert!(parse(&["--jpeg-xl"]).unwrap().jpeg_xl);
+        for mode in ["--no-jpeg-xl", "--no-rewrite", "--list", "--validate-only", "--repair-output", "--repair-local-links"] {
+            assert_eq!(parse(&["--jpeg-xl", mode]).unwrap_err().kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
 
     /// CLI and library downloads share the same index default. Opposite flags conflict.
     #[test]

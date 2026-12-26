@@ -272,7 +272,17 @@ fn verify_gif(file: File) -> io::Result<bool> {
 
 /// Walks JPEG SOI, SOF, segments, and entropy-coded SOS scans through the `0xFF 0xD9` EOI marker.
 fn verify_jpeg(file: File) -> io::Result<bool> {
-    let mut reader = BufReader::new(file);
+    verify_jpeg_stream(BufReader::new(file), None)
+}
+
+/// Check dimensions before an optional transcode can allocate coefficient buffers.
+/// Oversized originals remain valid for ordinary download and publication.
+pub(crate) fn jpeg_fits_conversion(bytes: &[u8], max_pixels: u64) -> bool {
+    verify_jpeg_stream(bytes, Some(max_pixels)).unwrap_or(false)
+}
+
+/// Inspect each frame header and scan through the end of image marker.
+fn verify_jpeg_stream(mut reader: impl Read, max_pixels: Option<u64>) -> io::Result<bool> {
     let mut soi = [0u8; 2];
     reader.read_exact(&mut soi)?;
     if soi != [0xFF, 0xD8] {
@@ -338,8 +348,11 @@ fn verify_jpeg(file: File) -> io::Result<bool> {
                 let mut sof = [0u8; 5];
                 reader.read_exact(&mut sof)?;
                 let precision = sof[0];
+                let height = u16::from_be_bytes([sof[1], sof[2]]);
                 let width = u16::from_be_bytes([sof[3], sof[4]]);
-                if precision == 0 || width == 0 {
+                if precision == 0 || width == 0 || max_pixels.is_some_and(|limit| {
+                    height == 0 || u64::from(width) * u64::from(height) > limit
+                }) {
                     return Ok(false);
                 }
                 skip_exact(&mut reader, u64::from(seg_len - 7))?;

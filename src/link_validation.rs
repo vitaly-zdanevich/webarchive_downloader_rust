@@ -237,6 +237,15 @@ pub(crate) fn extract_typed_document_references(
 /// targets, phpBB post fragment spellings, and images missing both `src` and `srcset`.
 /// Validation is read-only; unresolved references remain intact for future recovery.
 pub fn validate_local_links(root: &Path) -> Result<LinkValidationReport> {
+    validate_with_targets(root, &mut |_| {})
+}
+
+/// Also visit resolved, site-relative targets so a publishing pass can protect files
+/// still in use, including URLs in scripts resolved against each loading page.
+pub(crate) fn validate_with_targets(
+    root: &Path,
+    visit: &mut dyn FnMut(&Path),
+) -> Result<LinkValidationReport> {
     let root = normalize_path(root);
     let root = if root.as_os_str().is_empty() { std::env::current_dir()? } else { root };
     let mut files = Vec::new();
@@ -304,11 +313,12 @@ pub fn validate_local_links(root: &Path) -> Result<LinkValidationReport> {
                 report.checked += usize::from(target.is_none());
             }
             if let Some(target) = target {
+                visit(target.strip_prefix(&root)?);
                 check_target(&mut report, &file, &href, target);
             }
         }
     }
-    validate_script_links(&root, scripts, &mut report)?;
+    validate_script_links(&root, scripts, &mut report, visit)?;
     Ok(report)
 }
 
@@ -316,6 +326,7 @@ pub fn validate_local_links(root: &Path) -> Result<LinkValidationReport> {
 /// or a traversal above the output root escapes the project even if a namesake file exists.
 fn validate_script_links(
 	root: &Path, scripts: BTreeMap<PathBuf, BTreeSet<PathBuf>>, report: &mut LinkValidationReport,
+	visit: &mut dyn FnMut(&Path),
 ) -> Result<()> {
 	let canonical_root = root.canonicalize()?;
 	for (script, pages) in scripts {
@@ -346,6 +357,7 @@ fn validate_script_links(
 			for page in bases {
 				if let Some(target) = resolve_local_reference(root, page, &href) {
 					if seen.insert((href.clone(), target.clone())) {
+						visit(target.strip_prefix(root)?);
 						check_target(report, &script, &href, target);
 					}
 				} else if !strip_query_and_fragment(&href).is_empty() {
@@ -756,6 +768,7 @@ fn looks_like_static_subresource_reference(value: &str) -> bool {
 			| "jpe"
 			| "jpeg"
 			| "jpg"
+			| "jxl"
 			| "js"
 			| "m4a"
 			| "mid"
@@ -852,8 +865,10 @@ fn is_common_reference_extension(extension: &str) -> bool {
             | "html"
             | "ico"
             | "jar"
+            | "jpe"
             | "jpeg"
             | "jpg"
+            | "jxl"
             | "js"
             | "mid"
             | "midi"
@@ -877,7 +892,8 @@ fn is_common_reference_extension(extension: &str) -> bool {
     )
 }
 
-fn collect_candidate_files(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+/// Enumerate regular documents and scripts without following symlinks.
+pub(crate) fn collect_candidate_files(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(root).with_context(|| format!("failed to read {}", root.display()))? {
         let entry = entry.with_context(|| format!("failed to read entry in {}", root.display()))?;
         let file_type = entry
