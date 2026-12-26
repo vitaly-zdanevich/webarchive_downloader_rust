@@ -90,7 +90,9 @@ impl SiteMapper {
             || original_path.ends_with('/')
             || (should_be_html && extension_of(sanitized_segments.last().unwrap()).is_none());
         if needs_index_file {
-            sanitized_segments.push("index.html".to_owned());
+            // Directory-shaped feeds and assets must retain their actual type on static hosts.
+            let extension = extension_for_mimetype(mimetype).unwrap_or("html");
+            sanitized_segments.push(format!("index.{extension}"));
         } else if let Some(last_segment) = sanitized_segments.last_mut() {
             let current_extension = extension_of(last_segment).map(str::to_owned);
             if should_be_html && !current_extension.as_deref().is_some_and(is_html_extension) {
@@ -778,6 +780,25 @@ mod tests {
                 .unwrap(),
             PathBuf::from("css/site.css")
         );
+    }
+
+    /// Keep the directory layout while giving non-HTML documents a usable static MIME type.
+    #[test]
+    fn directory_indexes_follow_the_captured_type() {
+        let mapper = SiteMapper::new("example.com").unwrap();
+        for (path, mime, target) in [
+            ("rss/", "text/xml", "rss/index.xml"),
+            ("rss", "application/rss+xml", "rss.xml"),
+            ("atom/", "application/atom+xml; charset=utf-8", "atom/index.xml"),
+            ("", "text/html", "index.html"),
+            ("article/", "text/html", "article/index.html"),
+            ("image/", "image/jpeg", "image/index.jpg"),
+        ] {
+            assert_eq!(mapper.local_path_for_url(&format!("https://example.com/{path}"), mime).unwrap(), PathBuf::from(target));
+        }
+        let query = mapper.local_path_for_url("https://example.com/rss/?page=2", "text/xml").unwrap();
+        assert!(query.to_str().unwrap().starts_with("rss/index__q_"));
+        assert_eq!(query.extension().unwrap(), "xml");
     }
 
     #[test]

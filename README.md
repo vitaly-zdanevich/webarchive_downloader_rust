@@ -185,6 +185,12 @@ webarchive-downloader-rust another.by --overwrite
 Even with `--overwrite`, a recognized HTML error/redirect cannot replace an
 existing nonempty file. Failed transfers also leave the existing file intact.
 
+### Public static hosting
+
+- Directory URLs with a known non-HTML type keep the matching extension.
+  For example, a captured RSS feed at `/rss/` becomes `rss/index.xml` and
+  incoming links point to that file.
+
 ### Maximum Content Recovery
 
 To include indexed subdomains and recursively follow archived links without a
