@@ -561,3 +561,46 @@ async fn accepts_structurally_verified_legacy_image_fallback_after_exhausting_sh
     assert_eq!(bad_result.status.code(), Some(1));
     assert!(!truncated_output.path().join("truncated.jpg").exists());
 }
+
+/// An indexed response can change between replays. A late exact retry must discover
+/// dependencies and clear the failure, while a repeated mismatch remains unpublished.
+#[tokio::test]
+async fn rechecks_exact_digest_once_and_discovers_new_dependencies() {
+    let server = MockServer::start().await;
+    let out = tempfile::tempdir().unwrap();
+    let mut index = String::new();
+    for (file, mime, expected, recover) in [
+        ("index.html", "text/html", "<p>Collection</p><img src='recovered.png'>", true),
+        ("media.dat", "application/octet-stream", "audio", true),
+        ("broken.dat", "application/octet-stream", "expected", false),
+    ] {
+        let url = format!("http://example.com/{file}");
+        let row = format!("{NEW} {url} {mime} 200 {} -\n", sha1(expected.as_bytes()));
+        index.push_str(&row);
+        Mock::given(path("/cdx/search/cdx")).and(query_param("url", &url))
+            .respond_with(ResponseTemplate::new(200).set_body_string(row)).mount(&server).await;
+        let replay = format!("/web/{NEW}id_/{url}");
+        Mock::given(path(replay.clone())).respond_with(ResponseTemplate::new(200).set_body_string("wrong"))
+            .up_to_n_times(1).expect(1).mount(&server).await;
+        Mock::given(path(replay)).respond_with(ResponseTemplate::new(200)
+            .set_body_string(if recover { expected } else { "wrong again" }))
+            .expect(1).mount(&server).await;
+    }
+    let image = "http://example.com/recovered.png";
+    Mock::given(path("/cdx/search/cdx")).and(query_param("url", "example.com"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(index)).mount(&server).await;
+    Mock::given(path("/cdx/search/cdx")).and(query_param("url", image))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!("{NEW} {image} image/png 200 {} -\n", sha1(b"png"))))
+        .mount(&server).await;
+    Mock::given(path(format!("/web/{NEW}id_/{image}"))).respond_with(ResponseTemplate::new(200).set_body_string("png"))
+        .expect(1).mount(&server).await;
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_webarchive-downloader-rust"))
+        .args(["example.com", "--archive-root", &server.uri(), "--output"]).arg(out.path()).output().unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert_eq!(result.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("downloads failing integrity checks: 1") && stdout.contains("failed: 1"), "{stdout}");
+    assert!(stdout.contains("digest mismatches"), "{stdout}");
+    assert_eq!(std::fs::read(out.path().join("media.dat")).unwrap(), b"audio");
+    assert_eq!(std::fs::read(out.path().join("recovered.png")).unwrap(), b"png");
+    assert!(!out.path().join("broken.dat").exists());
+}

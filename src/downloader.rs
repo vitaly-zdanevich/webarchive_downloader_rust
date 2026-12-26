@@ -1,4 +1,5 @@
 mod asset_origins;
+mod failures;
 mod paging;
 mod replay_body;
 mod scripts;
@@ -193,6 +194,8 @@ struct DownloadJob {
     max_bytes: Option<u64>,
     /// Rejects HTML error/parked responses when recovering external non-HTML subresources.
     reject_html_response: bool,
+    /// Recheck only this exact indexed digest after other work finishes.
+    exact_retry: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -365,6 +368,7 @@ pub async fn download_site(
                 local_path,
                 max_bytes: None,
                 reject_html_response: false,
+                exact_retry: false,
             });
         } else {
             duplicate_paths += 1;
@@ -401,6 +405,8 @@ pub async fn download_site(
     let mut documents_to_remap = Vec::new();
     let mut script_referrers: HashMap<String, Vec<(PathBuf, Url)>> = HashMap::new();
     let mut js_discovery_files: Vec<TrackedJsFile> = Vec::new();
+    let mut failures = failures::Failures::default();
+    let mut mismatches = Vec::new();
     let mut deferred_not_found_jobs: Vec<(DownloadJob, Instant)> = Vec::new();
 
     let primary_total = jobs.len();
@@ -417,6 +423,7 @@ pub async fn download_site(
             job,
         )
         .await;
+        failures.observe(&retry_job, &result, &mut report);
         match result {
             Ok(DownloadStatus::Downloaded {
                 extra_download_refs: refs,
@@ -455,15 +462,13 @@ pub async fn download_site(
             Ok(DownloadStatus::SizeLimitExceeded | DownloadStatus::RejectedHtml) => report.skipped += 1,
             Ok(DownloadStatus::Cancelled) => report.cancelled += 1,
             Err(error) if is_unavailable_snapshot_error(&error) => {
-                report.unavailable_snapshots += 1;
                 if unavailable_snapshot_error_status(&error) == Some(StatusCode::NOT_FOUND) {
                     deferred_not_found_jobs.push((retry_job, Instant::now()));
                 }
                 eprintln!("snapshot unavailable: {error:#}");
             }
             Err(error) => {
-                report.failed += 1;
-                report.integrity_failures += usize::from(error.is::<InvalidPayload>());
+                failures::defer_mismatch(retry_job, &error, &mut mismatches);
                 eprintln!("download failed: {error:#}");
             }
         }
@@ -474,11 +479,14 @@ pub async fn download_site(
         }
     }
 
-    if !options.cancellation.is_cancelled() && !deferred_not_found_jobs.is_empty() {
-        let ready_deferred = ready_retries(&mut deferred_not_found_jobs, Instant::now());
+    if !options.cancellation.is_cancelled() {
+        let mut ready_deferred = ready_retries(&mut deferred_not_found_jobs, Instant::now());
+        if !options.rewrite_links || options.extra_download_max_bytes.is_none() {
+            ready_deferred.append(&mut mismatches);
+        }
         if !ready_deferred.is_empty() {
             println!(
-                "retrying {} primary snapshot(s) that earlier returned 404 Not Found",
+                "retrying {} deferred primary snapshot(s)",
                 ready_deferred.len()
             );
             for job in ready_deferred {
@@ -487,7 +495,7 @@ pub async fn download_site(
                 }
                 let local_path = job.local_path.clone();
                 let retry_job = job.clone();
-                match download_one(
+                let result = download_one(
                     &client,
                     &mapper,
                     &archive_root,
@@ -496,8 +504,9 @@ pub async fn download_site(
                     &known_paths,
                     job,
                 )
-                .await
-                {
+                .await;
+                failures.observe(&retry_job, &result, &mut report);
+                match result {
                     Ok(DownloadStatus::Downloaded {
                         extra_download_refs: refs,
                         retained_unusable,
@@ -505,7 +514,6 @@ pub async fn download_site(
                         script_referrers: page_scripts,
                         js_file,
                     }) => {
-                        report.unavailable_snapshots = report.unavailable_snapshots.saturating_sub(1);
                         report.downloaded += 1;
                         report.retained_unusable_captures += usize::from(retained_unusable);
                         extra_download_refs.extend(refs);
@@ -523,7 +531,6 @@ pub async fn download_site(
                         script_referrers: page_scripts,
                         js_file,
                     }) => {
-                        report.unavailable_snapshots = report.unavailable_snapshots.saturating_sub(1);
                         report.skipped += 1;
                         extra_download_refs.extend(refs);
                         if let Some(kind) = remap_kind {
@@ -535,23 +542,19 @@ pub async fn download_site(
                         }
                     }
                     Ok(DownloadStatus::SizeLimitExceeded | DownloadStatus::RejectedHtml) => {
-                        report.unavailable_snapshots = report.unavailable_snapshots.saturating_sub(1);
                         report.skipped += 1;
                     }
                     Ok(DownloadStatus::Cancelled) => {
-                        report.unavailable_snapshots = report.unavailable_snapshots.saturating_sub(1);
                         report.cancelled += 1;
                     }
                     Err(error) if is_unavailable_snapshot_error(&error) => {
-                        if unavailable_snapshot_error_status(&error) == Some(StatusCode::NOT_FOUND) {
+                        if !retry_job.exact_retry && unavailable_snapshot_error_status(&error) == Some(StatusCode::NOT_FOUND) {
                             deferred_not_found_jobs.push((retry_job, Instant::now()));
                         }
                         eprintln!("deferred snapshot retry still unavailable: {error:#}");
                     }
                     Err(error) => {
-                        report.unavailable_snapshots = report.unavailable_snapshots.saturating_sub(1);
-                        report.failed += 1;
-                        report.integrity_failures += usize::from(error.is::<InvalidPayload>());
+                        failures::defer_mismatch(retry_job, &error, &mut mismatches);
                         eprintln!("deferred snapshot retry failed: {error:#}");
                     }
                 }
@@ -593,9 +596,10 @@ pub async fn download_site(
 					let now = Instant::now();
 					retries = ready_retries(&mut deferred_not_found_jobs, now);
 					extra_download_refs = reopen_external_lookups(&mut deferred_external, now, &fallback_options.recovery);
-					if retries.is_empty() && extra_download_refs.is_empty() { break; }
+					if retries.is_empty() && mismatches.is_empty() && extra_download_refs.is_empty() { break; }
 					report.linked_files_unavailable -= extra_download_refs.len();
-					println!("late retry of {} indexed 404s and {} empty external lookups", retries.len(), extra_download_refs.len());
+					println!("late retry of {} indexed 404s, {} digest mismatches and {} empty external lookups", retries.len(), mismatches.len(), extra_download_refs.len());
+					retries.append(&mut mismatches);
 				}
 				let mut extra_resolution = resolve_extra_download_jobs(
 					&client,
@@ -634,14 +638,9 @@ pub async fn download_site(
 				}
 				report.linked_files_unavailable += extra_resolution.unavailable;
 
-				for (job, retry) in retries.into_iter().map(|job| (job, true))
-					.chain(extra_resolution.jobs.into_iter().map(|job| (job, false))) {
+				for job in retries.into_iter().chain(extra_resolution.jobs) {
 					let linked = job.max_bytes.is_some();
-					if retry {
-						report.unavailable_snapshots -= 1;
-						report.linked_files_unavailable -= usize::from(linked);
-					}
-					let retry_job = (!late_pass_started).then(|| job.clone());
+					let retry_job = job.clone();
 					let local_path = job.local_path.clone();
 					let result = download_one(
 						&client,
@@ -653,6 +652,7 @@ pub async fn download_site(
 						job,
 					)
 					.await;
+					failures.observe(&retry_job, &result, &mut report);
 					match result {
 						Ok(DownloadStatus::Downloaded {
 							retained_unusable,
@@ -708,18 +708,17 @@ pub async fn download_site(
 						}
 						Ok(DownloadStatus::Cancelled) => report.cancelled += 1,
 						Err(error) if is_unavailable_snapshot_error(&error) => {
-							report.unavailable_snapshots += 1;
-							report.linked_files_unavailable += usize::from(linked);
-							if let Some(job) = retry_job
+							if !late_pass_started
 								&& unavailable_snapshot_error_status(&error) == Some(StatusCode::NOT_FOUND)
 							{
-								deferred_not_found_jobs.push((job, Instant::now()));
+								deferred_not_found_jobs.push((retry_job, Instant::now()));
 							}
 							eprintln!("snapshot unavailable: {error:#}");
 						}
 						Err(error) => {
-							report.failed += 1;
-							report.integrity_failures += usize::from(error.is::<InvalidPayload>());
+							if !late_pass_started {
+								failures::defer_mismatch(retry_job, &error, &mut mismatches);
+							}
 							eprintln!("download failed: {error:#}");
 						}
 					}
@@ -835,15 +834,15 @@ pub async fn download_site(
                 &options.cancellation,
             )
             .await?;
-            if recovery_report.recovered > 0 {
+            if !recovery_report.recovered_paths.is_empty() {
                 println!(
                     "recovered {} missing static assets from Wayback",
-                    recovery_report.recovered
+                    recovery_report.recovered_paths.len()
                 );
             }
-            report.recovered_static_assets = recovery_report.recovered;
+            report.recovered_static_assets = recovery_report.recovered_paths.len();
             report.unavailable_static_assets = recovery_report.unavailable;
-            report.integrity_failures += recovery_report.integrity_failures;
+            failures.reconcile(&recovery_report, &mut report);
             stylesheet_aliases = recovery_report.stylesheet_aliases;
         }
 
@@ -1079,15 +1078,15 @@ pub async fn repair_output_dir(
             &options.cancellation,
         )
         .await?;
-        if recovery_report.recovered > 0 {
+        if !recovery_report.recovered_paths.is_empty() {
             println!(
                 "recovered {} missing static assets from Wayback",
-                recovery_report.recovered
+                recovery_report.recovered_paths.len()
             );
         }
-        report.recovered_static_assets = recovery_report.recovered;
+        report.recovered_static_assets = recovery_report.recovered_paths.len();
         report.unavailable_static_assets = recovery_report.unavailable;
-        report.integrity_failures += recovery_report.integrity_failures;
+        report.integrity_failures += recovery_report.invalid_paths.len();
         stylesheet_aliases = recovery_report.stylesheet_aliases;
 
         if !options.cancellation.is_cancelled() {
@@ -1538,14 +1537,14 @@ async fn download_one_inner(
     let mut retained_unusable = false;
 
     if should_buffer_response(&job.record, &job.local_path, options.rewrite_links) {
-        let (available_record, body) = fetch_record_bytes_with_alternate_capture(
-            client,
-            archive_root,
-            fallback_options,
-            &job.record,
-            &options.cancellation,
-        )
-        .await?;
+        let (available_record, body) = if job.exact_retry {
+            let body = fetch_record_bytes(client, archive_root, &job.record, 0, &options.cancellation).await?;
+            (job.record.clone(), body)
+        } else {
+            fetch_record_bytes_with_alternate_capture(
+                client, archive_root, fallback_options, &job.record, &options.cancellation,
+            ).await?
+        };
         let (record, body) = maybe_replace_unusable_capture(
             client,
             archive_root,
@@ -1724,6 +1723,7 @@ async fn download_one_inner(
             local_path: &job.local_path,
             max_bytes: job.max_bytes.unwrap_or(u64::MAX),
             reject_html: job.reject_html_response,
+            exact_retry: job.exact_retry,
         };
         match download_streamed_capture(client, archive_root, &job.record, target, fallback_options,
             &options.cancellation).await?
@@ -2106,6 +2106,7 @@ async fn resolve_extra_download_jobs(
                         local_path,
                         max_bytes: Some(max_bytes),
                         reject_html_response: is_external_asset,
+                        exact_retry: false,
                     });
                 }
             }
@@ -2149,6 +2150,7 @@ async fn resolve_extra_download_jobs(
                         local_path: target_local_path.clone(),
                         max_bytes: Some(max_bytes),
                         reject_html_response: is_external_asset,
+                        exact_retry: false,
                     });
                 }
                 if source_local_path != target_local_path && seen_paths.insert(source_local_path.clone()) {
@@ -2293,9 +2295,9 @@ fn is_html_path(path: &Path) -> bool {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct StaticAssetRecoveryReport {
-    recovered: usize,
+    recovered_paths: HashSet<PathBuf>,
     unavailable: usize,
-    integrity_failures: usize,
+    invalid_paths: HashSet<PathBuf>,
     /// Evidence-backed substitutes to publish only after exact recovery finishes.
     stylesheet_aliases: HashMap<PathBuf, PathBuf>,
 }
@@ -2372,7 +2374,7 @@ async fn recover_missing_static_assets(
         println!("{}", record.original);
         let downloaded = match download_streamed_capture(
             client, archive_root, &record,
-            StreamTarget { root: output_dir, local_path: &target, max_bytes, reject_html: false },
+            StreamTarget { root: output_dir, local_path: &target, max_bytes, reject_html: false, exact_retry: false },
             fallback_options, cancellation,
         )
         .await
@@ -2386,14 +2388,14 @@ async fn recover_missing_static_assets(
 				false
 			}
             Err(error) if error.is::<InvalidPayload>() => {
-                report.integrity_failures += 1;
+                report.invalid_paths.insert(target.clone());
                 eprintln!("static asset {}: {error:#}", target.display());
                 false
             }
             Err(error) => return Err(error),
         };
         if downloaded {
-            report.recovered += 1;
+            report.recovered_paths.insert(target);
         } else {
             report.unavailable += 1;
         }
@@ -2815,7 +2817,7 @@ async fn ensure_static_asset_alias_source(
     println!("{}", record.original);
     let downloaded = match download_streamed_capture(
         client, archive_root, record,
-        StreamTarget { root: output_dir, local_path: candidate, max_bytes, reject_html: false },
+        StreamTarget { root: output_dir, local_path: candidate, max_bytes, reject_html: false, exact_retry: false },
         fallback_options, cancellation,
     )
     .await
@@ -3931,6 +3933,7 @@ struct StreamTarget<'a> {
     local_path: &'a Path,
     max_bytes: u64,
     reject_html: bool,
+    exact_retry: bool,
 }
 
 /// Downloads one complete payload atomically, trying each eligible capture identity at most once.
@@ -3962,7 +3965,7 @@ async fn download_streamed_capture(
 
     loop {
         let route = client.active_route_label();
-        let max_not_found_retries = if switches == 0 {
+        let max_not_found_retries = if switches == 0 && !target.exact_retry {
             MAX_NOT_FOUND_SNAPSHOT_RETRIES
         } else {
             0
@@ -4038,6 +4041,7 @@ async fn download_streamed_capture(
             Err(error) => Err(error),
         };
 
+        // A late digest retry cannot switch dates or accept a structurally plausible mismatch.
         let (reason, step_result): (String, Result<LimitedDownloadOutcome>) = match result {
             Ok(StreamedOutcome::Published(LimitedDownloadOutcome::Downloaded)) => {
                 fallback.recovery.record(CaptureEvent {
@@ -4051,6 +4055,11 @@ async fn download_streamed_capture(
                 })?;
                 return Ok(LimitedDownloadOutcome::Downloaded);
             }
+            Ok(StreamedOutcome::Published(outcome)) if target.exact_retry => return Ok(outcome),
+            Ok(StreamedOutcome::VerifiedImageDigestMismatch(image)) if target.exact_retry => {
+                return Err(image.mismatch.into());
+            }
+            Err(error) if target.exact_retry => return Err(error),
             Ok(StreamedOutcome::Published(LimitedDownloadOutcome::RejectedHtml)) => (
                 "returned HTML for a binary resource".to_owned(),
                 Ok(LimitedDownloadOutcome::RejectedHtml),
@@ -5745,6 +5754,7 @@ mod tests {
                 local_path: Path::new("photo.gif"),
                 max_bytes: u64::MAX,
                 reject_html: false,
+                exact_retry: false,
             },
             &fallback,
             &CancellationFlag::new(),

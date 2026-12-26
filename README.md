@@ -444,7 +444,11 @@ When linked discovery finishes, one late pass revisits indexed 404s and empty
 external resource lookups that are at least a minute old. The downloader never
 waits just to make a retry eligible. Recovered pages can contribute additional
 links, and successful downloads update the original referring documents.
-The late pass excludes 410 and 451 responses.
+The late pass excludes 410 and 451 responses. After alternate captures are
+exhausted, a digest mismatch gets one additional check of the exact selected
+capture at the end of discovery. This check also runs when linked downloads
+are disabled. A successful late replay clears the earlier failure. The final
+snapshot totals also reflect exact files recovered during static asset recovery.
 If no usable replay remains during static-asset recovery, the asset is reported
 as unavailable and recovery continues, including when fetching an alias source.
 Both normal downloads and `--repair-output` still reach validation and the final
