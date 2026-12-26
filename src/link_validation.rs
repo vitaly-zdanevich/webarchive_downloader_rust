@@ -192,6 +192,10 @@ pub(crate) enum ReferenceOrigin {
     EmbeddedSubresource,
     /// A module specifier or a URL explicitly resolved against import.meta.url.
     ScriptRelative,
+    /// Frames navigate to documents but also make automatic requests.
+    Frame,
+    /// Computed requests are diagnostic evidence, never complete download targets.
+    Runtime,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -206,17 +210,24 @@ pub(crate) fn extract_typed_document_references(
 	input: &str,
 	kind: TextDocumentKind,
 ) -> Result<Vec<ExtractedReference>> {
-	match kind {
-		TextDocumentKind::Html => Ok(extract_html_references(input)?.references),
-		TextDocumentKind::Css => Ok(extract_css_url_references(input)
+	let mut references = match kind {
+		TextDocumentKind::Html => extract_html_references(input)?.references,
+		TextDocumentKind::Css => extract_css_url_references(input)
 			.into_iter()
 			.map(|value| ExtractedReference {
 				value,
 				origin: ReferenceOrigin::EmbeddedSubresource,
 			})
-			.collect()),
-		TextDocumentKind::JavaScript => Ok(extract_javascript_string_references(input)),
+			.collect(),
+		TextDocumentKind::JavaScript => extract_javascript_string_references(input),
+	};
+	references.retain(|r| r.origin != ReferenceOrigin::Runtime);
+	for reference in &mut references {
+		if reference.origin == ReferenceOrigin::Frame {
+			reference.origin = ReferenceOrigin::Navigation;
+		}
 	}
+	Ok(references)
 }
 
 /// Validates local references in generated HTML, CSS, and standalone JavaScript.
@@ -275,6 +286,12 @@ pub fn validate_local_links(root: &Path) -> Result<LinkValidationReport> {
         let mut seen_in_file = HashSet::new();
         for reference in references {
             report.record_remote_asset(&file, &reference);
+            if reference.origin == ReferenceOrigin::Runtime {
+                if reference.value.starts_with('/') && !reference.value.starts_with("//") {
+                    report.checked += usize::from(report.escaping_document_links.insert((file.clone(), reference.value)));
+                }
+                continue;
+            }
             let href = reference.value;
             if !seen_in_file.insert(href.clone()) { continue; }
             let trimmed = href.trim();
@@ -442,7 +459,7 @@ fn extract_html_references(input: &str) -> Result<HtmlReferenceReport> {
                             let origin = if tag.eq_ignore_ascii_case("frame")
                                 || tag.eq_ignore_ascii_case("iframe")
                             {
-                                ReferenceOrigin::Navigation
+                                ReferenceOrigin::Frame
                             } else {
                                 ReferenceOrigin::EmbeddedSubresource
                             };
@@ -653,7 +670,7 @@ fn describe_img_without_source(element: &lol_html::html_content::Element<'_, '_>
     }
 }
 
-fn extract_meta_refresh_reference(input: &str) -> Option<String> {
+pub(crate) fn extract_meta_refresh_reference(input: &str) -> Option<String> {
     let lower = input.to_ascii_lowercase();
     let url_marker = lower.find("url=")?;
     let value_start = url_marker + 4;
@@ -694,7 +711,8 @@ fn parse_srcset_references(input: &str) -> Vec<String> {
 
 /// Discovers decoded URL strings and generated HTML dependencies using the same JS parser as rewriting.
 fn extract_javascript_string_references(input: &str) -> Vec<ExtractedReference> {
-	let mut references = Vec::new();
+	let mut references: Vec<_> = crate::javascript::network_prefixes(input)
+		.map(|value| ExtractedReference { value, origin: ReferenceOrigin::Runtime }).collect();
 	for literal in crate::javascript::strings(input) {
 		if literal.is_bare_specifier() { continue; }
 		if literal.base != crate::javascript::LiteralBase::Document {

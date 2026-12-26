@@ -187,6 +187,26 @@ existing nonempty file. Failed transfers also leave the existing file intact.
 
 ### Public static hosting
 
+Fresh downloads prepare the site for public viewing by default. The downloader
+localizes recoverable resources first. It then removes recognized tracker embeds,
+live frames and external scripts that still point off-site. It neutralizes known
+analytics calls and computed root requests such as a timer assigning
+`img.src = "/ajax/ping?t=" + Date.now()`. Local gallery scripts, structured data
+and ordinary outgoing links remain available.
+
+Newly rewritten HTML includes a [Content Security Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CSP)
+that restricts automatic resource loads to local sources and blocks form submissions.
+External references can still appear in the validation report, including remote
+images blocked by that policy. Archived JavaScript can still run and navigate,
+and pages on the same origin share access to that origin. Publish on a dedicated
+origin and review the site before sharing it. The policy cannot make arbitrary
+archived code trustworthy.
+
+Use `--no-museum` to keep the original live behavior alongside local link
+rewriting. Use `--no-rewrite` to keep the captured response bytes. Use a fresh
+output directory when changing these choices. Skipped pages keep their previous
+presentation.
+
 ```sh
 webarchive-downloader-rust example.org --output public \
     --capture-cache ../wayback-captures
@@ -312,6 +332,7 @@ Useful options:
 --overwrite
 --recover-existing
 --no-rewrite
+--no-museum
 --capture-cache DIR
 --no-wayback-comment
 --no-validate-links
@@ -496,7 +517,9 @@ CSS, and static JavaScript strings. It checks standalone scripts from each
 known loading directory. It also reports links that escape a project
 subpath, even when a file with the same path exists in the archive. With no
 known loading page, it can still check origin-root URLs and module dependencies.
-The report separates embedded remote assets from recognized trackers and
+The report includes external frames and computed URL prefixes in recognized
+JavaScript network calls. Partial URLs are excluded from asset discovery.
+It separates embedded remote assets from recognized trackers and
 counts each source file and URL pair once. These are informational findings.
 External navigation links are excluded. Validation makes no network requests.
 Images without a usable `src` or `srcset` are reported separately. Explicitly

@@ -78,6 +78,10 @@ struct Cli {
     #[arg(long)]
     no_rewrite: bool,
 
+    /// Keep original tracking code, live embeds and form behavior in rewritten pages.
+    #[arg(long, conflicts_with_all = ["no_rewrite", "list", "repair_output", "repair_local_links", "validate_only"])]
+    no_museum: bool,
+
     /// Reuse verified original Wayback captures between builds, outside the output tree.
     #[arg(long, value_name = "DIR", conflicts_with_all = ["list", "repair_output", "repair_local_links", "validate_only"])]
     capture_cache: Option<PathBuf>,
@@ -250,6 +254,7 @@ async fn run(started_at: Instant) -> Result<ExitCode> {
             cancellation: cancellation.clone(),
         },
         PreservationOptions {
+            no_museum: cli.no_museum,
             capture_cache: cli.capture_cache,
         },
     )

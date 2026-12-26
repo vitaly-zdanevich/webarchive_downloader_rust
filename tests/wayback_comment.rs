@@ -1,5 +1,6 @@
 //! Verifies Wayback Machine source comments in rewritten HTML output and opt-out CLI flags.
 
+use webarchive_downloader_rust::downloader::PUBLIC_VIEW_POLICY;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -82,7 +83,7 @@ async fn wayback_comment_default_and_opt_out_flags() {
 	assert_eq!(
 		saved_index,
 		format!(
-			"<!DOCTYPE html>\n<!-- Archived from Wayback Machine: {}/web/{timestamp}/http://example.com/ -->\n<html><head><link rel=\"stylesheet\" href=\"style.css\"></head><body><a href=\"about.html\">About</a><img src=\"pixel.gif\"></body></html>",
+			"<!DOCTYPE html>\n<!-- Archived from Wayback Machine: {}/web/{timestamp}/http://example.com/ -->\n<html><head>{PUBLIC_VIEW_POLICY}<link rel=\"stylesheet\" href=\"style.css\"></head><body><a href=\"about.html\">About</a><img src=\"pixel.gif\"></body></html>",
 			server.uri()
 		)
 	);
@@ -92,7 +93,7 @@ async fn wayback_comment_default_and_opt_out_flags() {
 	assert_eq!(
 		saved_about,
 		format!(
-			"\u{feff}<!-- Archived from Wayback Machine: {}/web/{timestamp}/http://example.com/about.html -->\n{about_body}",
+			"\u{feff}<!-- Archived from Wayback Machine: {}/web/{timestamp}/http://example.com/about.html -->\n{PUBLIC_VIEW_POLICY}{about_body}",
 			server.uri()
 		)
 	);
@@ -118,11 +119,11 @@ async fn wayback_comment_default_and_opt_out_flags() {
 	);
 	assert_eq!(
 		fs::read_to_string(no_comment_out.path().join("index.html")).unwrap(),
-		"<!DOCTYPE html>\n<html><head><link rel=\"stylesheet\" href=\"style.css\"></head><body><a href=\"about.html\">About</a><img src=\"pixel.gif\"></body></html>"
+		format!("<!DOCTYPE html>\n<html><head>{PUBLIC_VIEW_POLICY}<link rel=\"stylesheet\" href=\"style.css\"></head><body><a href=\"about.html\">About</a><img src=\"pixel.gif\"></body></html>")
 	);
 	assert_eq!(
 		fs::read_to_string(no_comment_out.path().join("about.html")).unwrap(),
-		format!("\u{feff}{about_body}")
+		format!("\u{feff}{PUBLIC_VIEW_POLICY}{about_body}")
 	);
 
 	let no_rewrite_out = tempfile::tempdir().unwrap();

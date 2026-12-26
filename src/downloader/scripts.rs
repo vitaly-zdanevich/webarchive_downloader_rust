@@ -146,6 +146,7 @@ pub(super) async fn rewrite_standalone_scripts(
 	known_paths: &HashMap<String, PathBuf>,
 	scripts: &[TrackedJsFile],
 	referrers: &HashMap<String, Vec<(PathBuf, Url)>>,
+	public_view: bool,
 ) -> Result<usize> {
 	let mut pages: BTreeMap<PathBuf, Vec<ScriptChoice>> = BTreeMap::new();
 	let mut paging_loaders = HashSet::new();
@@ -238,6 +239,10 @@ pub(super) async fn rewrite_standalone_scripts(
 			}
 			let rendered =
 				rewrite_standalone_javascript(&source, &literals, &context, &script_context);
+			// Clean each localized edition before computing its published integrity hashes.
+			let rendered = if public_view {
+				crate::javascript::clean_network_calls(&rendered)
+			} else { rendered };
 			let selected = if let Some(first) = &canonical {
 				if first == &rendered {
 					script.local_path.clone()

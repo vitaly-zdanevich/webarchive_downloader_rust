@@ -112,3 +112,26 @@ fn root_relative_image_endpoints_remain_directories_under_subdomains() {
 		r#"<img src="../../photo/?code=1#here"><img src="//outside.test/x/">"#
 	);
 }
+
+/// Computed requests and frames load automatically. A partial URL must never
+/// become a local missing-file target or be confused with an outbound citation.
+#[test]
+fn validates_dynamic_network_prefixes_and_frames_without_crawling_them() {
+	let root = tempfile::tempdir().unwrap();
+	std::fs::write(root.path().join("index.html"), r#"
+		<a href="https://external.test/story">Read</a>
+		<iframe src="https://external.test/box"></iframe><script src="site.js"></script>
+		<script>fetch('/live/search?q='+term); new Image().src='//counter.yadro.ru/hit?r'+document.referrer;</script>
+	"#).unwrap();
+	std::fs::write(root.path().join("site.js"), r#"
+		img.src = "/ajax/service/ping?t=" + Date.now();
+		var example = "/sample/" + name;
+		el.src = 'images/' + id + '.jpg';
+	"#).unwrap();
+	let report = validate_local_links(root.path()).unwrap();
+	assert_eq!(report.remote_assets.len(), 1, "{report:?}");
+	assert_eq!(report.remote_trackers.len(), 1);
+	assert_eq!(report.escaping_script_links.len(), 1);
+	assert_eq!(report.escaping_document_links.len(), 1);
+	assert!(report.missing.is_empty(), "{report:?}");
+}

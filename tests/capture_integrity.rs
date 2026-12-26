@@ -635,8 +635,8 @@ async fn cached_fresh_build_preserves_raw_captures_and_feed_types() {
             .up_to_n_times(1).expect(1).mount(&server).await;
     }
     Mock::given(path("/cdx/search/cdx")).and(query_param("url", "example.com"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(rows)).expect(2).mount(&server).await;
-    for (name, option) in [("public", None), ("raw", Some("--no-rewrite"))] {
+        .respond_with(ResponseTemplate::new(200).set_body_string(rows)).expect(3).mount(&server).await;
+    for (name, option) in [("public", None), ("legacy", Some("--no-museum")), ("raw", Some("--no-rewrite"))] {
         let output = root.path().join(name);
         let result = std::process::Command::new(env!("CARGO_BIN_EXE_webarchive-downloader-rust"))
             .args(["example.com", "--archive-root", &server.uri(), "--max-extra-download-size-mib", "0"])
@@ -654,6 +654,12 @@ async fn cached_fresh_build_preserves_raw_captures_and_feed_types() {
             assert_eq!(script, js);
         } else {
             assert!(html.contains("rss/index.xml") && html.contains("localNav()"), "{html}");
+            assert_eq!(html.contains("Content-Security-Policy"), name == "public");
+            for marker in ["ga('send'", "counter.yadro", "social.test"] {
+                assert_eq!(html.contains(marker), name == "legacy", "{html}");
+            }
+            assert!(script.contains("localNav"));
+            assert_eq!(script.contains("/ajax/service/ping"), name == "legacy", "{script}");
         }
     }
 }

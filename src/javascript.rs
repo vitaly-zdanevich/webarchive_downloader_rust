@@ -1,4 +1,6 @@
 //! Parses static JavaScript strings without confusing comments, regexes or template text with code.
+mod network;
+pub(crate) use network::{clean as clean_network_calls, prefixes as network_prefixes, tracker_url};
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;

@@ -1,5 +1,6 @@
 //! Verifies GitHub Pages markers through the real download, repair, and read-only CLI modes.
 
+use webarchive_downloader_rust::downloader::PUBLIC_VIEW_POLICY;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -74,7 +75,7 @@ async fn download_and_resume_prepare_github_pages_without_clobbering_marker() {
     assert_eq!(fs::read(&marker).unwrap(), b"");
     let history = output.join("_hosts/archive.example.com/history.html");
     let expected_history = format!(
-        "<!-- Archived from Wayback Machine: {}/web/20060101000000/http://archive.example.com/history.html -->\n<p>History</p>",
+        "<!-- Archived from Wayback Machine: {}/web/20060101000000/http://archive.example.com/history.html -->\n{PUBLIC_VIEW_POLICY}<p>History</p>",
         server.uri()
     );
     assert_eq!(fs::read_to_string(&history).unwrap(), expected_history);

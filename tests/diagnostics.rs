@@ -1,5 +1,6 @@
 //! Checks retry routing and completion diagnostics against mock archive responses.
 
+use webarchive_downloader_rust::downloader::PUBLIC_VIEW_POLICY;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::{
@@ -46,7 +47,7 @@ async fn default_domain_discovery_downloads_unlinked_subdomain_content() {
 		assert_eq!(
 			std::fs::read_to_string(output.path().join("index.html")).unwrap(),
 			format!(
-				"<!-- Archived from Wayback Machine: {}/web/20260918000000/http://example.com/index.html -->\n<p>Main site</p>",
+				"<!-- Archived from Wayback Machine: {}/web/20260918000000/http://example.com/index.html -->\n{PUBLIC_VIEW_POLICY}<p>Main site</p>",
 				server.uri()
 			),
 		);
@@ -56,7 +57,7 @@ async fn default_domain_discovery_downloads_unlinked_subdomain_content() {
 			assert_eq!(
 				std::fs::read_to_string(history).unwrap(),
 				format!(
-					"<!-- Archived from Wayback Machine: {}/web/20260918000000/http://archive.example.com/history.html -->\n<p>Unlinked history</p>",
+					"<!-- Archived from Wayback Machine: {}/web/20260918000000/http://archive.example.com/history.html -->\n{PUBLIC_VIEW_POLICY}<p>Unlinked history</p>",
 					server.uri()
 				),
 			);
@@ -309,15 +310,15 @@ async fn completion_reports_retained_unusable_captures() {
 	assert_eq!(
 		std::fs::read_to_string(output.path().join("blocked.html")).unwrap(),
 		format!(
-			"<!-- Archived from Wayback Machine: {}/web/20260911000000/http://example.com/blocked.html -->\n{blocked}",
-			server.uri()
+			"<!-- Archived from Wayback Machine: {}/web/20260911000000/http://example.com/blocked.html -->\n{}",
+			server.uri(), blocked.replace("<html>", &format!("<html>{PUBLIC_VIEW_POLICY}"))
 		)
 	);
 	assert_eq!(
 		std::fs::read_to_string(output.path().join("recovered.html")).unwrap(),
 		format!(
-			"<!-- Archived from Wayback Machine: {}/web/20260910000000/http://example.com/recovered.html -->\n{usable}",
-			server.uri()
+			"<!-- Archived from Wayback Machine: {}/web/20260910000000/http://example.com/recovered.html -->\n{}",
+			server.uri(), usable.replace("<html>", &format!("<html>{PUBLIC_VIEW_POLICY}"))
 		)
 	);
 }

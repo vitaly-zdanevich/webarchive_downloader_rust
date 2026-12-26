@@ -1,5 +1,6 @@
 //! Exercises preservation behavior against a local mock Wayback server.
 
+use webarchive_downloader_rust::downloader::PUBLIC_VIEW_POLICY;
 use std::path::Path;
 use std::time::Duration;
 
@@ -341,7 +342,7 @@ async fn fresh_download_recovers_verification_page_and_reports_unrecoverable_gat
 
 	let report = crawl_example_host(&server, options(output.path(), None)).await;
 	let saved = std::fs::read_to_string(output.path().join("index.html")).unwrap();
-	assert!(saved.contains(article) && saved.contains(&format!("/web/{oldest}/{home}")), "{saved}");
+	assert!(saved.contains(&article.replace("<head>", &format!("<head>{PUBLIC_VIEW_POLICY}"))) && saved.contains(&format!("/web/{oldest}/{home}")), "{saved}");
 	assert_eq!(report.retained_unusable_captures, 1);
 	assert_eq!(report.unusable_html_files, 1);
 	let events = std::fs::read_to_string(output.path().join(".wayback-state/captures.jsonl")).unwrap();
@@ -787,8 +788,8 @@ async fn missing_replay_search_checks_more_than_twenty_captures() {
 	assert_eq!(
 		std::fs::read_to_string(output.path().join("index.html")).unwrap(),
 		format!(
-			"<!-- Archived from Wayback Machine: {}/web/20260801000000/{original} -->\n{body}",
-			server.uri()
+			"<!-- Archived from Wayback Machine: {}/web/20260801000000/{original} -->\n{}",
+			server.uri(), body.replace("<html>", &format!("<html>{PUBLIC_VIEW_POLICY}"))
 		)
 	);
 	let requests = server.received_requests().await.unwrap();

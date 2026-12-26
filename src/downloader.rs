@@ -1,5 +1,7 @@
 mod asset_origins;
 mod failures;
+mod museum;
+pub use museum::POLICY as PUBLIC_VIEW_POLICY;
 mod paging;
 mod replay_body;
 mod scripts;
@@ -319,9 +321,12 @@ fn reopen_external_lookups(
     }).collect()
 }
 
-/// Optional features of a fresh static build.
+/// Optional features of a fresh static build. Normal rewritten downloads apply
+/// public viewing protections. Raw downloads skip all presentation changes.
 #[derive(Clone, Debug, Default)]
 pub struct PreservationOptions {
+    /// Disable the default live-embed and analytics cleanup.
+    pub no_museum: bool,
     /// Store verified original replay bytes outside the public directory.
     pub capture_cache: Option<PathBuf>,
 }
@@ -344,6 +349,7 @@ pub async fn download_site_with_preservation(
     options: DownloadOptions,
     preservation: PreservationOptions,
 ) -> Result<DownloadReport> {
+    let public_view = options.rewrite_links && !preservation.no_museum;
     if let Some(directory) = &preservation.capture_cache {
         fs::create_dir_all(&options.output_dir).await?;
         client.cache = Some(crate::capture_cache::CaptureCache::open(directory, &options.output_dir)?);
@@ -426,6 +432,7 @@ pub async fn download_site_with_preservation(
     };
     let mut extra_download_refs = HashSet::new();
     let mut documents_to_remap = Vec::new();
+    let mut new_pages = Vec::new();
     let mut script_referrers: HashMap<String, Vec<(PathBuf, Url)>> = HashMap::new();
     let mut js_discovery_files: Vec<TrackedJsFile> = Vec::new();
     let mut failures = failures::Failures::default();
@@ -458,6 +465,9 @@ pub async fn download_site_with_preservation(
                 report.downloaded += 1;
                 report.retained_unusable_captures += usize::from(retained_unusable);
                 extra_download_refs.extend(refs);
+                if public_view && rewritten == Some(TextDocumentKind::Html) {
+                    new_pages.push(local_path.clone());
+                }
                 if let Some(kind) = rewritten {
                     documents_to_remap.push((local_path.clone(), kind));
                 }
@@ -540,6 +550,9 @@ pub async fn download_site_with_preservation(
                         report.downloaded += 1;
                         report.retained_unusable_captures += usize::from(retained_unusable);
                         extra_download_refs.extend(refs);
+                        if public_view && rewritten == Some(TextDocumentKind::Html) {
+                            new_pages.push(local_path.clone());
+                        }
                         if let Some(kind) = rewritten {
                             documents_to_remap.push((local_path.clone(), kind));
                         }
@@ -688,6 +701,9 @@ pub async fn download_site_with_preservation(
 							report.retained_unusable_captures += usize::from(retained_unusable);
 							report.extra_downloads += usize::from(linked);
 							extra_download_refs.extend(refs);
+							if public_view && rewritten == Some(TextDocumentKind::Html) {
+								new_pages.push(local_path.clone());
+							}
 							if let Some(kind) = rewritten {
 								documents_to_remap.push((local_path.clone(), kind));
 							}
@@ -816,10 +832,23 @@ pub async fn download_site_with_preservation(
                 &known_paths,
                 &js_discovery_files,
                 &script_referrers,
+                public_view,
             )
             .await?;
             if rewritten_js > 0 {
                 println!("rewrote {rewritten_js} standalone JavaScript files");
+            }
+        }
+
+        // Preserve newly localized embeds before filtering live requests. Make
+        // aliases from the resulting public copy, without filtering skipped HTML.
+        for page in new_pages {
+            if options.cancellation.is_cancelled() { break; }
+            let path = options.output_dir.join(page);
+            let html = fs::read_to_string(&path).await?;
+            let cleaned = museum::prepare_html(&html)?;
+            if cleaned != html {
+                write_bytes_atomic(&path, cleaned.as_bytes()).await?;
             }
         }
 
@@ -7714,7 +7743,7 @@ mod tests {
         // Each unavailable asset counts once even if the empty lookup ran twice.
         assert_eq!(report.linked_files_unavailable, 3);
         assert_eq!(report.remote_assets, 3);
-        assert_eq!(report.remote_trackers, 1);
+        assert_eq!(report.remote_trackers, 0, "default public pages remove tracker embeds");
         assert_eq!(report.missing_local_links, 0);
         assert_eq!(
             std::fs::read(output.path().join("_hosts/img123.imageshack.us/img123/shot.jpg"))
