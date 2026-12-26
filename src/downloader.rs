@@ -5,6 +5,7 @@ pub use museum::POLICY as PUBLIC_VIEW_POLICY;
 mod paging;
 mod replay_body;
 mod scripts;
+mod unreachable;
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -323,12 +324,24 @@ fn reopen_external_lookups(
 
 /// Optional features of a fresh static build. Normal rewritten downloads apply
 /// public viewing protections. Raw downloads skip all presentation changes.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PreservationOptions {
     /// Disable the default live-embed and analytics cleanup.
     pub no_museum: bool,
     /// Store verified original replay bytes outside the public directory.
     pub capture_cache: Option<PathBuf>,
+    /// Build a separate index of public HTML outside ordinary navigation by default.
+    pub index_unreachable: bool,
+}
+
+impl Default for PreservationOptions {
+    fn default() -> Self {
+        Self {
+            no_museum: false,
+            capture_cache: None,
+            index_unreachable: true,
+        }
+    }
 }
 
 /// Download a site with the default public static presentation settings.
@@ -954,6 +967,10 @@ pub async fn download_site_with_preservation(
             report.cancelled += 1;
             return Ok(report);
         }
+    }
+
+    if preservation.index_unreachable && options.rewrite_links && report.cancelled == 0 {
+        unreachable::generate(&options.output_dir, &options.cancellation).await?;
     }
 
     if options.validate_links && report.cancelled == 0 {

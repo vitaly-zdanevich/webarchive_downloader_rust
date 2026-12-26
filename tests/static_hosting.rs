@@ -90,6 +90,23 @@ async fn download_and_resume_prepare_github_pages_without_clobbering_marker() {
     assert_eq!(fs::read(&marker).unwrap(), b"existing deployment marker\n");
 }
 
+/// A new or resumed download exposes the unlinked subdomain unless the user opts out.
+#[tokio::test]
+async fn unreachable_index_defaults_to_on_and_respects_opt_out() {
+    let server = mock_archive().await;
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path();
+    let index = output.join("unreachable.html");
+    assert_success(&run_cli(output, &server.uri(), &["--no-index-unreachable"]).await);
+    assert!(!index.exists());
+    let home = fs::read(output.join("index.html")).unwrap();
+    assert_success(&run_cli(output, &server.uri(), &[]).await);
+    let contents = fs::read_to_string(&index).unwrap();
+    assert!(contents.contains(r#"href="_hosts/archive.example.com/history.html""#));
+    assert!(!contents.contains(r#"href="index.html""#));
+    assert_eq!(fs::read(output.join("index.html")).unwrap(), home);
+}
+
 /// Both repair modes prepare an existing archive without fetching or altering its content.
 #[tokio::test]
 async fn repairs_create_nojekyll_and_preserve_existing_marker() {
@@ -104,6 +121,7 @@ async fn repairs_create_nojekyll_and_preserve_existing_marker() {
 
         assert_success(&run_cli(output.path(), "http://127.0.0.1:1", &[mode]).await);
         assert_eq!(fs::read(&marker).unwrap(), b"");
+        assert!(!output.path().join("unreachable.html").exists());
         assert_eq!(
             fs::read_to_string(&history).unwrap(),
             "<p>Preserved history</p>"

@@ -86,6 +86,16 @@ struct Cli {
     #[arg(long, value_name = "DIR", conflicts_with_all = ["list", "repair_output", "repair_local_links", "validate_only"])]
     capture_cache: Option<PathBuf>,
 
+    /// Skip the default unreachable.html index of pages outside homepage navigation.
+    #[arg(long = "no-index-unreachable", action = clap::ArgAction::SetFalse,
+        conflicts_with_all = ["list", "repair_output", "repair_local_links", "validate_only"])]
+    index_unreachable: bool,
+
+    /// Accept the original opt-in spelling for existing download commands.
+    #[arg(long = "index-unreachable", hide = true,
+        conflicts_with_all = ["index_unreachable", "no_rewrite", "list", "repair_output", "repair_local_links", "validate_only"])]
+    explicit_index_unreachable: bool,
+
     /// Omit the Wayback Machine snapshot URL comment normally inserted at the top of rewritten HTML pages.
     #[arg(long)]
     no_wayback_comment: bool,
@@ -256,6 +266,7 @@ async fn run(started_at: Instant) -> Result<ExitCode> {
         PreservationOptions {
             no_museum: cli.no_museum,
             capture_cache: cli.capture_cache,
+            index_unreachable: cli.index_unreachable,
         },
     )
     .await
@@ -523,6 +534,22 @@ fn format_elapsed_time(duration: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CLI and library downloads share the same index default. Opposite flags conflict.
+    #[test]
+    fn unreachable_index_is_enabled_unless_disabled() {
+        assert!(PreservationOptions::default().index_unreachable);
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["webarchive-downloader-rust", "example.com"].into_iter().chain(args.iter().copied()))
+        };
+        assert!(parse(&[]).unwrap().index_unreachable);
+        assert!(parse(&["--index-unreachable"]).unwrap().index_unreachable);
+        assert!(!parse(&["--no-index-unreachable"]).unwrap().index_unreachable);
+        assert_eq!(
+            parse(&["--index-unreachable", "--no-index-unreachable"]).unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+    }
 
 	/// Obsolete CLI aliases are not retained solely for older invocations.
 	#[test]

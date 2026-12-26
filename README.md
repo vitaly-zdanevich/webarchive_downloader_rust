@@ -220,6 +220,17 @@ webarchive-downloader-rust example.org --output public \
   are fetched again. Captures without a usable CDX digest and partial responses
   are excluded. Discovery still requires Wayback and the cache cannot supply
   records missing from the current index.
+- Rewritten downloads generate `unreachable.html` by default, including
+  on resume. Link to it from your project description or archive landing page.
+  The historical homepage stays unchanged by the index generator. The index lists
+  pages outside local navigation from the homepage with escaped titles and
+  relative links. The scan follows anchors, image maps, frames and refresh
+  targets. It does not run scripts. The index skips recognized errors,
+  generated redirects, common private paths, password forms and pages marked
+  `noindex`. Review the list before publication. These exclusions apply to the
+  index only. A captured file already using the index name is preserved.
+  `--no-index-unreachable` skips generation and leaves any existing index alone.
+  `--no-rewrite` also skips generation. `--no-museum` only controls live behavior.
 - Directory URLs with a known non-HTML type keep the matching extension.
   For example, a captured RSS feed at `/rss/` becomes `rss/index.xml` and
   incoming links point to that file.
@@ -334,6 +345,7 @@ Useful options:
 --no-rewrite
 --no-museum
 --capture-cache DIR
+--no-index-unreachable
 --no-wayback-comment
 --no-validate-links
 --strict-validate-links

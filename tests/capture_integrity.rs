@@ -661,5 +661,11 @@ async fn cached_fresh_build_preserves_raw_captures_and_feed_types() {
             assert!(script.contains("localNav"));
             assert_eq!(script.contains("/ajax/service/ping"), name == "legacy", "{script}");
         }
+        let index = output.join("unreachable.html");
+        assert_eq!(index.exists(), name != "raw");
+        if name != "raw" {
+            let contents = std::fs::read_to_string(index).unwrap();
+            assert!(contents.contains("Lost article") && !contents.contains("rss/index.xml"));
+        }
     }
 }
