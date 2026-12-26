@@ -352,7 +352,7 @@ Useful options:
 --max-extra-download-size-mib N
 --timeout-seconds N
 --ssh USER@HOST  (repeatable)
---user-agent "webarchive-downloader-rust/0.6.0 your-email@example.com"
+--user-agent "webarchive-downloader-rust/0.7.0 your-email@example.com"
 ```
 
 ## GitHub Pages
