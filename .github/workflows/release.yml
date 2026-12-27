@@ -54,6 +54,7 @@ jobs:
         with:
           name: ${{ matrix.asset_name }}
           path: dist/${{ matrix.asset_name }}
+          archive: false # Each job uploads one binary, so the release job can skip ZIP extraction.
           if-no-files-found: error
 
   release:
