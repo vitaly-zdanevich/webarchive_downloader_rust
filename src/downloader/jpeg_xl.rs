@@ -2,12 +2,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use ring::digest::{Context as Digest, SHA256};
 
-use super::{CancellationFlag, apply_late_path_remappings, is_html_path, write_bytes_atomic};
+use super::{CancellationFlag, regular_file, apply_late_path_remappings, is_html_path, write_bytes_atomic};
 use crate::link_validation::collect_candidate_files;
 use crate::pathmap::normalize_lookup_url;
 use crate::recovery::RecoveryState;
@@ -203,6 +203,11 @@ impl Conversion {
         Ok(())
     }
 
+    /// Resolve a captured image after verified conversion, including resumed builds.
+    pub(super) fn published_path<'a>(&'a self, source: &'a Path) -> &'a Path {
+        self.links.get(source).map_or(source, PathBuf::as_path)
+    }
+
     /// Only a newly published replacement needs a final check for references to its source.
     pub(super) fn has_replacements(&self) -> bool {
         !self.pending.is_empty()
@@ -307,23 +312,6 @@ fn is_jpeg(path: &Path) -> bool {
             .iter()
             .any(|name| ext.eq_ignore_ascii_case(name))
     })
-}
-
-/// Journal paths must never traverse a symlink, escape the output or name private state.
-fn regular_file(root: &Path, relative: &Path) -> Result<bool> {
-    if relative.starts_with(".wayback-state")
-        || !relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-    {
-        return Ok(false);
-    }
-    let path = root.join(relative);
-    match fs::symlink_metadata(&path) {
-        Ok(meta) => Ok(meta.is_file() && path.canonicalize()? == path),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
 }
 
 /// Stream the digest so the two verification passes use bounded memory.

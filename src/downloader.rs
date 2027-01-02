@@ -10,6 +10,7 @@ pub use museum::POLICY as PUBLIC_VIEW_POLICY;
 mod paging;
 mod replay_body;
 mod scripts;
+mod thumbnails;
 mod unreachable;
 
 use std::borrow::Cow;
@@ -975,6 +976,15 @@ pub async fn download_site_with_preservation(
             return Ok(report);
         }
         images.rewrite_documents().await?;
+    }
+
+    if public_view && report.cancelled == 0 && !options.cancellation.is_cancelled() {
+        let previews = thumbnails::publish(
+            &options.output_dir, &fallback_options.recovery, images.as_ref(), &options.cancellation,
+        ).await?;
+        if previews > 0 {
+            println!("showing {previews} labelled thumbnails for missing full-size images");
+        }
     }
 
     if preservation.index_unreachable && options.rewrite_links && report.cancelled == 0 {
@@ -5263,6 +5273,23 @@ fn temp_path_for(destination: &Path) -> PathBuf {
         .map(|name| name.to_string_lossy())
         .unwrap_or_else(|| "download".into());
     destination.with_file_name(format!(".{file_name}.webarchive-downloader-rust.tmp"))
+}
+
+/// Journal paths must never traverse a symlink, escape the output or name private state.
+fn regular_file(root: &Path, relative: &Path) -> Result<bool> {
+    if relative.starts_with(".wayback-state")
+        || !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Ok(false);
+    }
+    let path = root.join(relative);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => Ok(meta.is_file() && path.canonicalize()? == path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn has_non_empty_file(path: &Path) -> Result<bool> {

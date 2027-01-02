@@ -195,6 +195,15 @@ analytics calls and computed root requests such as a timer assigning
 `img.src = "/ajax/ping?t=" + Date.now()`. Local gallery scripts, structured data
 and ordinary outgoing links remain available.
 
+If a full-size photo is missing, the public copy can show a labelled archived
+thumbnail. The thumbnail must link directly to the detail page, match the
+missing filename and come from a `thumb/`, `thumbs/`, `thumbnail/` or
+`thumbnails/` subdirectory of the same image directory. Conflicting previews
+and existing responsive images are skipped. The downloader adds a
+[`srcset` candidate](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/img#srcset)
+and retains the original `src`. Strict validation still reports the missing
+photo. A resumed public build removes the preview when it recovers the original.
+
 Newly rewritten HTML includes a [Content Security Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CSP)
 that restricts automatic resource loads to local sources and blocks form submissions.
 External references can still appear in the validation report, including remote
@@ -203,10 +212,10 @@ and pages on the same origin share access to that origin. Publish on a dedicated
 origin and review the site before sharing it. The policy cannot make arbitrary
 archived code trustworthy.
 
-Use `--no-museum` to keep the original live behavior alongside local link
-rewriting. Use `--no-rewrite` to keep the captured response bytes. Use a fresh
-output directory when changing these choices. Skipped pages keep their previous
-presentation.
+Use `--no-museum` to skip thumbnail previews and keep the original live behavior
+alongside local link rewriting. Use `--no-rewrite` to keep the captured response
+bytes. Use a fresh output directory when changing these choices. Skipped pages
+keep their previous presentation.
 
 ```sh
 webarchive-downloader-rust example.org --output public \
@@ -231,7 +240,7 @@ webarchive-downloader-rust example.org --output public \
   `noindex`. Review the list before publication. These exclusions apply to the
   index only. A captured file already using the index name is preserved.
   `--no-index-unreachable` skips generation and leaves any existing index alone.
-  `--no-rewrite` also skips generation. `--no-museum` only controls live behavior.
+  `--no-rewrite` also skips generation. `--no-museum` leaves index generation enabled.
 - Directory URLs with a known non-HTML type keep the matching extension.
   For example, a captured RSS feed at `/rss/` becomes `rss/index.xml` and
   incoming links point to that file.

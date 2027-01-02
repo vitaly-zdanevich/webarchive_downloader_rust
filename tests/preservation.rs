@@ -1026,3 +1026,60 @@ async fn legacy_query_paging_preserves_static_click_and_keyboard_destinations() 
 	crawl_example_host(&server, config).await;
 	assert_eq!(read(), html);
 }
+
+/// Use a thumbnail only when its album link points to the exact page with the missing image.
+/// The original must remain missing in validation and replace the preview on a later run.
+#[tokio::test]
+async fn gallery_shows_confirmed_jxl_thumbnail_until_the_photo_is_recovered() {
+	let server = MockServer::start().await;
+	let output = tempfile::tempdir().unwrap();
+	let stamp = "20150607000000";
+	let home = "http://example.com/";
+	let page = "http://example.com/album/frame/";
+	let image = "http://cdn.example.com/photos/band.jpg";
+	let thumb = "http://cdn.example.com/photos/thumbs/band.jpg";
+	let records = format!(
+		"{stamp} {home} text/html 200 - 100\n{stamp} {page} text/html 200 - 100\n{stamp} {thumb} image/jpeg 200 - 4777\n"
+	);
+	Mock::given(path("/cdx/search/cdx"))
+		.and(query_param("url", "example.com"))
+		.respond_with(ResponseTemplate::new(200).set_body_string(&records))
+		.up_to_n_times(1).mount(&server).await;
+	mock_cdx(&server, "example.com", "host", &format!("{records}{stamp} {image} image/jpeg 200 - 4777\n")).await;
+	Mock::given(path("/cdx/search/cdx"))
+		.and(query_param("matchType", "exact"))
+		.respond_with(ResponseTemplate::new(200).set_body_string(""))
+		.mount(&server).await;
+	mock_capture(&server, stamp, home, 200, &format!(
+		"<html><head></head><body><a href='{page}'><img src='{thumb}' width='150'></a></body></html>"
+	)).await;
+	mock_capture(&server, stamp, page, 200, &format!(
+		"<html><head></head><body><img src='{image}' alt='Band' width='800' height='533'></body></html>"
+	)).await;
+	for url in [image, thumb] {
+		Mock::given(path(format!("/web/{stamp}id_/{url}")))
+			.respond_with(ResponseTemplate::new(200).set_body_raw(include_bytes!("fixtures/pattern.jpg").to_vec(), "image/jpeg"))
+			.mount(&server).await;
+	}
+	let config = options(output.path(), Some(u64::MAX));
+	let first = crawl_example_host(&server, config.clone()).await;
+	let html_path = output.path().join("album/frame/index.html");
+	let report = output.path().join(".wayback-state/missing-assets.jsonl");
+	let target = "_hosts/cdn.example.com/photos/band.jpg";
+	assert_eq!(first.unique_missing_targets, 1);
+	assert_eq!(first.unavailable_static_assets, 1);
+	assert!(!output.path().join(target).exists());
+	let entry: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+	assert_eq!(entry["local_path"], target);
+	assert_eq!(entry["reason"], "no_matching_capture");
+	assert!(entry["urls"].as_array().unwrap().iter().any(|url| url == image));
+	let html = std::fs::read_to_string(&html_path).unwrap();
+	assert!(html.contains("srcset=\"../../_hosts/cdn.example.com/photos/thumbs/band.jpg.jxl 1x\""), "{html}");
+	assert_eq!(html.matches("Full-size image unavailable").count(), 1);
+	let second = crawl_example_host(&server, config).await;
+	assert_eq!(second.unique_missing_targets, 0);
+	assert_eq!(std::fs::read_to_string(report).unwrap(), "");
+	let html = std::fs::read_to_string(html_path).unwrap();
+	assert!(html.contains("photos/band.jpg.jxl"), "{html}");
+	assert!(!html.contains("srcset") && !html.contains("Full-size image unavailable"), "{html}");
+}
