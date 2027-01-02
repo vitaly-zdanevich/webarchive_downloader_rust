@@ -36,8 +36,8 @@ This is an early but working Rust CLI. It:
 - handles Ctrl-C by stopping new downloads and reporting the partial output
 - reports the output folder size and 10 biggest files at the end
 - prints elapsed runtime followed by the finish date and time in the machine's local timezone
-- tries alternate captures for recognized HTML redirects, verification screens, and server error pages, including ones served with HTTP 200
-- skips duplicate session-only URLs and hosting placeholder captures by default
+- tries alternate captures for recognized HTML redirects, verification screens, hosting defaults and server errors, including ones served with HTTP 200
+- skips duplicate session-only URLs and known hosting placeholder paths by default
 - streams binary files to disk
 - verifies newly fetched replay bytes against Wayback's indexed SHA-1 when available and retries other captures on a mismatch
 - replaces eligible JPEGs with smaller JPEG XL files after verifying byte-exact reconstruction (disable with `--no-jpeg-xl`)
@@ -530,9 +530,15 @@ in otherwise usable pages. Preserve the current output and use a new output
 directory when testing a fresh download with these fixes. The downloader still
 keeps one selected version per URL, not a historical timeline.
 
-If the latest HTML capture is a redirect, a recognized verification screen, or
-an empty nginx 502 retry page, the downloader tries other captures of that URL
-within the requested date range. When a domain changed hands, use `--to` with
+If a selected HTML capture is a redirect, a recognized verification screen,
+an empty nginx 502 retry page or a stock hosting page, the downloader tries
+other captures of that URL within the requested date range. It recognizes
+common English templates from ISPmanager, nginx, Apache, cPanel, Plesk and IIS.
+A product name or a generic “Coming soon” message alone is insufficient.
+If no usable capture is available, the downloader keeps the page, reports it
+as unusable and leaves it out of `unreachable.html`.
+
+When a domain changed hands, use `--to` with
 the last date you want to preserve. A later owner's working homepage can still
 mention the same domain and pass the content checks.
 

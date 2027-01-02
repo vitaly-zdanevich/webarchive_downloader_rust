@@ -1,8 +1,10 @@
+mod hosting;
+
 use std::cell::{Cell, RefCell};
 use lol_html::html_content::TextType;
 use lol_html::{HtmlRewriter, Settings, comments, element, text};
 
-/// Detects redirects and structured error pages without rejecting quoted discussion text.
+/// Detects redirects, hosting defaults and errors while preserving quoted discussion text.
 pub fn is_unusable_html_capture(input: &str) -> bool {
 	let (discussion, forum_error) = forum_page_signals(input);
 	if discussion {
@@ -73,7 +75,7 @@ fn has_soft_redirect_marker(input: &str) -> bool {
     has_meta_refresh || has_script_redirect
 }
 
-/// Checks access-denied responses and HTTP-200 verification or gateway templates.
+/// Checks access-denied responses, verification screens, gateway errors and hosting defaults.
 fn is_server_placeholder_html(input: &str) -> bool {
     let lower = input.to_ascii_lowercase();
     let short_access_denied = visible_text_len(input) <= 768
@@ -96,6 +98,7 @@ fn is_server_placeholder_html(input: &str) -> bool {
             && (lower.contains("name=\"login\"") || lower.contains("id=\"login\"")))
         || ((lower.contains("verified") || lower.contains("nginx:"))
             && is_verification_or_gateway_page(input))
+        || hosting::is_default_page(input, &lower)
 }
 
 /// Matches the verification prompt in visible text or an explicitly empty nginx retry page.

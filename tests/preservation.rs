@@ -351,6 +351,47 @@ async fn fresh_download_recovers_verification_page_and_reports_unrecoverable_gat
 	assert!(events.iter().any(|e| e["record"]["original"] == gallery && e["record"]["timestamp"] == middle && e["outcome"] == "unusable"));
 }
 
+/// A host can serve a control panel at a real URL, even with HTTP 200. Skip
+/// such replays during recovery and keep unrecoverable defaults out of the index.
+#[tokio::test]
+async fn fresh_download_skips_hosting_defaults_and_indexes_genuine_orphans() {
+	let server = MockServer::start().await;
+	let output = tempfile::tempdir().unwrap();
+	let home = "http://example.com/";
+	let orphan = "http://example.com/old.html";
+	let article = "http://example.com/guide.html";
+	let newest = "20220526000000";
+	let middle = "20210526000000";
+	let oldest = "20190526000000";
+	let isp = "<div>Welcome !<b>Site dev.example.org just created.<br>Real content coming soon.</b><a>&copy; ISPmanager control panel</a></div>";
+	let nginx = "<title>Welcome to nginx!</title><body><h1>Welcome to nginx!</h1><p>If you see this page, nginx is successfully installed and working.</p></body>";
+	let home_record = format!("{newest} {home} text/html 200 NGINX 100\n");
+	let orphan_record = format!("{newest} {orphan} text/html 200 ISP 100\n");
+	mock_cdx(&server, "example.com", "host", &format!(
+		"{home_record}{orphan_record}{newest} {article} text/html 200 GUIDE 100\n"
+	)).await;
+	mock_cdx(&server, home, "exact", &format!(
+		"{home_record}{middle} {home} text/html 200 ISP 100\n{oldest} {home} text/html 200 MUSEUM 100\n"
+	)).await;
+	mock_cdx(&server, orphan, "exact", &orphan_record).await;
+	mock_capture(&server, newest, home, 200, nginx).await;
+	// This fallback mentions "example" and would otherwise pass the site identity check.
+	mock_capture(&server, middle, home, 200, isp).await;
+	mock_capture(&server, oldest, home, 200, "<html><body>Example.com museum</body></html>").await;
+	mock_capture(&server, newest, orphan, 200, isp).await;
+	mock_capture(&server, newest, article, 200, &format!("<title>Hosting guide</title><article>{isp}</article>")).await;
+
+	let report = crawl_example_host(&server, options(output.path(), None)).await;
+	let saved = std::fs::read_to_string(output.path().join("index.html")).unwrap();
+	assert!(saved.contains("Example.com museum") && saved.contains(&format!("/web/{oldest}/{home}")), "{saved}");
+	assert_eq!(report.failed, 0);
+	assert_eq!(report.retained_unusable_captures, 1);
+	assert_eq!(report.unusable_html_files, 1);
+	assert!(std::fs::read_to_string(output.path().join("old.html")).unwrap().contains("ISPmanager"));
+	let index = std::fs::read_to_string(output.path().join("unreachable.html")).unwrap();
+	assert!(index.contains("guide.html") && !index.contains("old.html"), "{index}");
+}
+
 /// Explicit overwrite must not replace useful content with a recognized error page.
 #[tokio::test]
 async fn overwrite_keeps_good_content_when_only_error_capture_remains() {
