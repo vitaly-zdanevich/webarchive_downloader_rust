@@ -319,7 +319,7 @@ The saved variants provide evidence for a fallback. They cannot prove what the
 missing version contained.
 
 Exact CDX responses are reused across recovery passes within one run. A long
-crawl can recheck an empty external asset lookup once after linked discovery.
+crawl can recheck empty lookups for external assets and local or related-host images.
 Empty results expire between runs, and CDX failures are never cached as
 missing content. Forum error detection uses structured message containers and
 does not treat quotations inside discussions as missing-content pages. Missing
@@ -523,8 +523,13 @@ If a selected replay returns 404, 410, or 451 even though CDX listed it as a
 successful capture, the downloader tries alternate captures of the same URL.
 This applies to buffered pages and streamed files.
 When linked discovery finishes, one late pass revisits indexed 404s and empty
-external resource lookups that are at least a minute old. The downloader never
-waits just to make a retry eligible. Recovered pages can contribute additional
+lookups for external resources and related-site raster images that are at
+least a minute old. For multiple images in the same non-root directory the
+downloader can query the directory prefix once and select only the exact
+requested URLs. Query-bearing URLs and external resources retain individual
+lookups. Size limits, date filters and replay verification still apply.
+The downloader never waits just to make a retry eligible.
+Recovered pages can contribute additional
 links, and successful downloads update the original referring documents.
 The late pass excludes 410 and 451 responses. After alternate captures are
 exhausted, a digest mismatch gets one additional check of the exact selected
