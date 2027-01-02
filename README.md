@@ -303,6 +303,14 @@ Original references are retained even when linked downloads are disabled.
 Successful streamed downloads also record the original URL, timestamp, and CDX
 digest of the capture that supplied the published file, including a fallback.
 
+After static recovery and alias creation, `.wayback-state/missing-assets.jsonl`
+lists unresolved local asset paths, candidate URLs and the outcome of the last
+recovery pass. A new pass replaces the report and clears resolved entries.
+An empty CDX result (`no_matching_capture`) only describes the search within
+the chosen scope. A failed search (`lookup_failed`) is inconclusive. Other
+outcomes include an unknown original URL, a size limit, an unavailable replay
+with its HTTP status, or failed payload verification. Keep this report private.
+
 Resume uses local references and the journal without replaying healthy files.
 An interrupted final journal entry is ignored with a warning; earlier
 successful entries remain usable.

@@ -3,6 +3,8 @@ mod failures;
 mod image_recovery;
 mod jpeg_xl;
 pub use jpeg_xl::JpegXlReport;
+mod missing_assets;
+use missing_assets::{MissingAsset, Reason as MissingReason};
 mod museum;
 pub use museum::POLICY as PUBLIC_VIEW_POLICY;
 mod paging;
@@ -894,6 +896,7 @@ pub async fn download_site_with_preservation(
         }
 
         let mut stylesheet_aliases = HashMap::new();
+        let mut unresolved = None;
         if let Some(max_bytes) = options.extra_download_max_bytes
             && !options.cancellation.is_cancelled()
         {
@@ -915,8 +918,8 @@ pub async fn download_site_with_preservation(
                 );
             }
             report.recovered_static_assets = recovery_report.recovered_paths.len();
-            report.unavailable_static_assets = recovery_report.unavailable;
             failures.reconcile(&recovery_report, &mut report);
+            unresolved = Some(recovery_report.missing);
             stylesheet_aliases = recovery_report.stylesheet_aliases;
         }
 
@@ -953,24 +956,10 @@ pub async fn download_site_with_preservation(
         };
         report.static_asset_aliases_created =
             alternate_page_aliases + post_recovery_static_aliases;
-        report.unavailable_static_assets = report
-            .unavailable_static_assets
-            .saturating_sub(report.static_asset_aliases_created);
-        if report.unavailable_static_assets > 0 {
-            if options
-                .extra_download_max_bytes
-                .is_some_and(is_unlimited_extra_download_size)
-            {
-                println!(
-                    "missing static assets unavailable in Wayback: {}",
-                    report.unavailable_static_assets
-                );
-            } else {
-                println!(
-                    "missing static assets unavailable in Wayback or over size limit: {}",
-                    report.unavailable_static_assets
-                );
-            }
+        if let Some(missing) = unresolved {
+            report.unavailable_static_assets = missing_assets::write_report(
+                &options.output_dir, &missing, &options.cancellation,
+            ).await?;
         }
         if options.cancellation.is_cancelled() {
             report.cancelled += 1;
@@ -1154,6 +1143,7 @@ pub async fn repair_output_dir(
         ..RepairReport::default()
     };
     let mut stylesheet_aliases = HashMap::new();
+    let mut unresolved = None;
 
     if let Some(max_bytes) = options.extra_download_max_bytes {
         let records = fetch_recovery_records(&client, &mapper, &options).await?;
@@ -1187,7 +1177,7 @@ pub async fn repair_output_dir(
             );
         }
         report.recovered_static_assets = recovery_report.recovered_paths.len();
-        report.unavailable_static_assets = recovery_report.unavailable;
+        unresolved = Some(recovery_report.missing);
         report.integrity_failures += recovery_report.invalid_paths.len();
         stylesheet_aliases = recovery_report.stylesheet_aliases;
 
@@ -1232,24 +1222,10 @@ pub async fn repair_output_dir(
             println!("created {static_asset_aliases} local aliases for missing static assets");
         }
         report.static_asset_aliases_created += static_asset_aliases;
-        report.unavailable_static_assets = report
-            .unavailable_static_assets
-            .saturating_sub(report.static_asset_aliases_created);
-        if report.unavailable_static_assets > 0 {
-            if options
-                .extra_download_max_bytes
-                .is_some_and(is_unlimited_extra_download_size)
-            {
-                println!(
-                    "missing static assets unavailable in Wayback: {}",
-                    report.unavailable_static_assets
-                );
-            } else {
-                println!(
-                    "missing static assets unavailable in Wayback or over size limit: {}",
-                    report.unavailable_static_assets
-                );
-            }
+        if let Some(missing) = unresolved {
+            report.unavailable_static_assets = missing_assets::write_report(
+                &options.output_dir, &missing, &options.cancellation,
+            ).await?;
         }
     }
 
@@ -2397,7 +2373,7 @@ fn is_html_path(path: &Path) -> bool {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct StaticAssetRecoveryReport {
     recovered_paths: HashSet<PathBuf>,
-    unavailable: usize,
+    missing: Vec<MissingAsset>,
     invalid_paths: HashSet<PathBuf>,
     /// Evidence-backed substitutes to publish only after exact recovery finishes.
     stylesheet_aliases: HashMap<PathBuf, PathBuf>,
@@ -2440,29 +2416,26 @@ async fn recover_missing_static_assets(
         let record = if let Some(record) = records_by_path.get(&target) {
             record.clone()
         } else {
-            let lookup = find_missing_static_asset_record(
-                client,
-                archive_root,
-                fallback_options,
-                origins.candidates(mapper, &target),
-                max_bytes,
-            )
-            .await?;
-            match lookup.record {
-                Some(record) => record,
-                None => {
-                    if !lookup.inconclusive
+            let urls = origins.candidates(mapper, &target);
+            match find_missing_static_asset_record(
+                client, archive_root, fallback_options, &urls, max_bytes,
+            ).await? {
+                ExtraDownloadLookup::Found(record) => record,
+                ExtraDownloadLookup::Missing(reason) => {
+                    if reason == MissingReason::NoMatchingCapture
                         && let Some(source) = origins.css_source(output_dir, mapper, &target, max_bytes).await?
                     {
-                        report.stylesheet_aliases.insert(target, source);
+                        report.stylesheet_aliases.insert(target.clone(), source);
                     }
-                    report.unavailable += 1;
+                    report.missing.push(MissingAsset { local_path: target, urls, reason });
                     continue;
                 }
             }
         };
         if record.length.is_some_and(|length| length > max_bytes) {
-            report.unavailable += 1;
+            report.missing.push(MissingAsset {
+                local_path: target, urls: vec![record.original], reason: MissingReason::SizeLimit,
+            });
             continue;
         }
 
@@ -2473,33 +2446,33 @@ async fn recover_missing_static_assets(
         }
 
         println!("{}", record.original);
-        let downloaded = match download_streamed_capture(
+        let reason = match download_streamed_capture(
             client, archive_root, &record,
             StreamTarget { root: output_dir, local_path: &target, max_bytes, reject_html: false, exact_retry: false },
             fallback_options, cancellation,
         )
         .await
         {
-            Ok(LimitedDownloadOutcome::Downloaded) => true,
-            Ok(LimitedDownloadOutcome::SizeLimitExceeded | LimitedDownloadOutcome::RejectedHtml) => {
-                false
+            Ok(LimitedDownloadOutcome::Downloaded) => {
+                report.recovered_paths.insert(target);
+                continue;
             }
-			Err(error) if is_unavailable_snapshot_error(&error) => {
-				eprintln!("static asset snapshot unavailable: {error:#}");
-				false
-			}
+            Ok(LimitedDownloadOutcome::SizeLimitExceeded) => MissingReason::SizeLimit,
+            Ok(LimitedDownloadOutcome::RejectedHtml) => MissingReason::RejectedHtml,
+            Err(error) if is_unavailable_snapshot_error(&error) => {
+                eprintln!("static asset snapshot unavailable: {error:#}");
+                MissingReason::ReplayUnavailable {
+                    status: unavailable_snapshot_error_status(&error).map(|s| s.as_u16()),
+                }
+            }
             Err(error) if error.is::<InvalidPayload>() => {
                 report.invalid_paths.insert(target.clone());
                 eprintln!("static asset {}: {error:#}", target.display());
-                false
+                MissingReason::InvalidPayload
             }
             Err(error) => return Err(error),
         };
-        if downloaded {
-            report.recovered_paths.insert(target);
-        } else {
-            report.unavailable += 1;
-        }
+        report.missing.push(MissingAsset { local_path: target, urls: vec![record.original], reason });
     }
 
     Ok(report)
@@ -3356,11 +3329,10 @@ fn is_recoverable_static_asset(path: &Path) -> bool {
     )
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct ExtraDownloadLookup {
-    record: Option<CdxRecord>,
-    /// A failed lookup or over-limit capture cannot prove an exact version absent.
-    inconclusive: bool,
+/// Only an empty, successful index lookup permits an evidence-backed CSS alias.
+enum ExtraDownloadLookup {
+    Found(CdxRecord),
+    Missing(MissingReason),
 }
 
 /// Keeps unknown-length captures eligible; actual response sizes are checked on download.
@@ -3372,13 +3344,16 @@ async fn find_missing_static_asset_record(
     client: &WaybackClient,
     archive_root: &Url,
     fallback_options: &FallbackOptions,
-    candidates: Vec<String>,
+    candidates: &[String],
     max_bytes: u64,
 ) -> Result<ExtraDownloadLookup> {
-    let mut lookup = ExtraDownloadLookup::default();
+    if candidates.is_empty() {
+        return Ok(ExtraDownloadLookup::Missing(MissingReason::UnknownOriginal));
+    }
+    let mut reason = MissingReason::NoMatchingCapture;
 
     for candidate in candidates {
-        for target in fallback_capture_targets(&candidate) {
+        for target in fallback_capture_targets(candidate) {
             let mut query = CdxQuery::new(
                 target.clone(),
                 MatchType::Exact,
@@ -3396,22 +3371,23 @@ async fn find_missing_static_asset_record(
                     Err(error) if is_cdx_connectivity_error(&error) => return Err(error),
                     Err(error) => {
                         eprintln!("static asset CDX lookup failed for {target}: {error:#}");
-                        lookup.inconclusive = true;
+                        reason = MissingReason::LookupFailed;
                         continue;
                     }
                 };
 
             for record in records {
                 if record.length.is_none_or(|length| length <= max_bytes) {
-                    lookup.record = Some(record);
-                    return Ok(lookup);
+                    return Ok(ExtraDownloadLookup::Found(record));
                 }
-                lookup.inconclusive = true;
+                if reason != MissingReason::LookupFailed {
+                    reason = MissingReason::SizeLimit;
+                }
             }
         }
     }
 
-    Ok(lookup)
+    Ok(ExtraDownloadLookup::Missing(reason))
 }
 
 enum ExtraDownloadOutcome {

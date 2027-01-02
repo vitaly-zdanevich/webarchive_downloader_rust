@@ -125,6 +125,15 @@ async fn check_completion(repair: bool, strict: bool) {
 		std::fs::read(output.path().join(LOCAL_DIR).join("z-good.gif")).unwrap(),
 		b"GIF89a"
 	);
+	let journal = std::fs::read_to_string(output.path().join(".wayback-state/missing-assets.jsonl")).unwrap();
+	let failures: Vec<serde_json::Value> = journal.lines()
+		.map(|line| serde_json::from_str(line).unwrap()).collect();
+	assert_eq!(failures.len(), 3);
+	for (failure, code) in failures.iter().zip([404, 410, 451]) {
+		assert_eq!(failure["status"], code);
+		assert_eq!(failure["reason"], "replay_unavailable");
+		assert!(failure["urls"][0].as_str().unwrap().starts_with(&format!("http://{HOST}/shared/")));
+	}
 	for name in ["hd_products.gif", "missing.gif", "restricted.gif"] {
 		assert!(!output.path().join(LOCAL_DIR).join(name).exists());
 	}
