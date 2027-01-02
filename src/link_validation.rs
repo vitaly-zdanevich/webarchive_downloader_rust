@@ -437,6 +437,9 @@ fn extract_html_references(input: &str) -> Result<HtmlReferenceReport> {
 						Ok(())
 					}
 				}),
+                // The original detail page remains a recovery and validation target
+                // even when the album displays a non-link or opens the image directly.
+                collect_attr!("a[data-wayback-detail-href]", "data-wayback-detail-href", references, ReferenceOrigin::Navigation),
                 element!("*[href]", {
                     let references = Rc::clone(&references);
                     let post_links = &post_links;

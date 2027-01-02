@@ -736,6 +736,7 @@ pub(crate) fn remap_local_html_paths(
 				}
 			}),
 			attr_rewriter!("a[href]", "href", remapper_ref, ReferenceKind::Document),
+			attr_rewriter!("a[data-wayback-detail-href]", "data-wayback-detail-href", remapper_ref, ReferenceKind::Document),
 			attr_rewriter!("blockquote[cite]", "cite", remapper_ref, ReferenceKind::Document),
 			attr_rewriter!("q[cite]", "cite", remapper_ref, ReferenceKind::Document),
 			attr_rewriter!("del[cite]", "cite", remapper_ref, ReferenceKind::Document),

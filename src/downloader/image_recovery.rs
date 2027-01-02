@@ -15,16 +15,16 @@ use crate::wayback_client::WaybackClient;
 
 /// Limit additional related-site discovery to raster assets, excluding page navigation.
 pub(super) fn image_url(reference: &str) -> bool {
-    Url::parse(reference).is_ok_and(|url| {
-        Path::new(url.path())
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| {
-                matches!(
-                    s.to_ascii_lowercase().as_str(),
-                    "jpg" | "jpeg" | "jpe" | "jxl" | "gif" | "png" | "webp" | "avif" | "bmp"
-                )
-            })
+    Url::parse(reference).is_ok_and(|url| raster_path(Path::new(url.path())))
+}
+
+/// Limit both image lookup and direct gallery navigation to raster images.
+pub(super) fn raster_path(path: &Path) -> bool {
+    path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "jpg" | "jpeg" | "jpe" | "jxl" | "gif" | "png" | "webp" | "avif" | "bmp"
+        )
     })
 }
 

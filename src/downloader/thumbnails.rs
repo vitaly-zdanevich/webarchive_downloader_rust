@@ -1,16 +1,15 @@
-//! Display a surviving thumbnail only when both the album link and the image
-//! path corroborate its identity. Keep the missing original visible to recovery.
+//! Present surviving gallery images and keep missing pages and originals
+//! visible to validation and recovery. Only adapt corroborated album links.
 
-use std::cell::{Cell, RefCell};
+mod navigation;
+
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use anyhow::Result;
-use lol_html::{
-    HtmlRewriter, RewriteStrSettings, Settings, element, end_tag, html_content::ContentType,
-    rewrite_str,
-};
+use lol_html::{RewriteStrSettings, element, end_tag, html_content::ContentType, rewrite_str};
 
 use super::{CancellationFlag, jpeg_xl, museum, write_bytes_atomic};
 use crate::html_attrs::{decoded_attribute, set_decoded_attribute};
@@ -36,88 +35,75 @@ fn original_for_thumbnail(path: &Path) -> Option<PathBuf> {
     Some(parent.parent()?.join(path.file_name()?))
 }
 
-/// Index only archived images. A guessed alias or a leftover file is insufficient.
-fn available(
-    root: &Path,
-    state: &RecoveryState,
-    images: Option<&jpeg_xl::Conversion>,
-) -> Result<Option<HashMap<PathBuf, PathBuf>>> {
-    let mut candidates = HashMap::new();
-    state.visit_saved(|event| {
-        if event.outcome == "downloaded"
-            && event.record.mimetype.starts_with("image/")
-            && let Some(original) = original_for_thumbnail(&event.local_path)
-        {
-            let thumb = images.map_or(event.local_path.as_path(), |xl| {
-                xl.published_path(&event.local_path)
-            });
-            candidates.insert(thumb.to_owned(), original);
+/// Match the published path, including reversible JPEG XL conversions, to
+/// its original journal name. Never select an alias or leftover as a photo.
+#[derive(Default)]
+struct Gallery {
+    thumbnails: HashMap<PathBuf, PathBuf>,
+    originals: HashMap<PathBuf, PathBuf>,
+}
+
+impl Gallery {
+    /// Collect the journal paths first so no filesystem work holds its lock.
+    fn available(
+        root: &Path,
+        state: &RecoveryState,
+        images: Option<&jpeg_xl::Conversion>,
+    ) -> Result<Option<Self>> {
+        let mut candidates = Vec::new();
+        let mut has_thumbnails = false;
+        state.visit_saved(|event| {
+            // Include referenced thumbnails even when only the full image survived.
+            if !has_thumbnails {
+                has_thumbnails = event
+                    .references
+                    .iter()
+                    .any(|url| url.to_ascii_lowercase().contains("/thumb"));
+            }
+            if event.outcome == "downloaded" && event.record.mimetype.starts_with("image/") {
+                has_thumbnails |= original_for_thumbnail(&event.local_path).is_some();
+                candidates.push(event.local_path.clone());
+            }
+        });
+        if !has_thumbnails {
+            return Ok(None);
         }
-    });
-    // Most sites have no thumbnails. Avoid rereading the entire site in that case.
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-    let mut available = HashMap::new();
-    for (thumb, original) in candidates {
-        if super::regular_file(root, &thumb)?
-            && root.join(&thumb).metadata()?.len() > 0
-            && !root.join(&original).try_exists()?
-        {
-            available.insert(root.join(thumb), root.join(original));
+        let mut gallery = Gallery::default();
+        for source in candidates {
+            let published = images.map_or(source.as_path(), |xl| xl.published_path(&source));
+            if !super::regular_file(root, published)? || root.join(published).metadata()?.len() == 0
+            {
+                continue;
+            }
+            if let Some(original) = original_for_thumbnail(&source) {
+                gallery
+                    .thumbnails
+                    .insert(root.join(published), root.join(original));
+            } else if super::image_recovery::raster_path(&source) {
+                gallery
+                    .originals
+                    .insert(root.join(&source), root.join(published));
+            }
         }
+        Ok(Some(gallery))
     }
-    Ok(Some(available))
 }
 
 /// Map each linked detail page and expected full image to an unambiguous preview.
 type Evidence = HashMap<PathBuf, HashMap<PathBuf, Option<PathBuf>>>;
 
-/// The link must enclose the thumbnail. A neighbouring photo, caption or script
-/// mentioning the same page is insufficient evidence.
-fn collect_links(
-    root: &Path,
-    file: &Path,
-    html: &str,
-    available: &HashMap<PathBuf, PathBuf>,
-    evidence: &mut Evidence,
-) -> Result<()> {
-    let anchor = RefCell::new(None);
-    let mut parser = HtmlRewriter::new(
-        Settings {
-            element_content_handlers: vec![
-                element!("a[href]", |el| {
-                    *anchor.borrow_mut() = decoded_attribute(el, "href")
-                        .and_then(|href| resolve_local_reference(root, file, &href));
-                    Ok(())
-                }),
-                element!("a[href] > img[src]", |el| {
-                    if let Some(page) = anchor.borrow().as_ref()
-                        && let Some(src) = decoded_attribute(el, "src")
-                        && let Some(thumb) = resolve_local_reference(root, file, &src)
-                        && let Some(original) = available.get(&thumb)
-                    {
-                        evidence
-                            .entry(page.clone())
-                            .or_default()
-                            .entry(original.clone())
-                            .and_modify(|prior| {
-                                if prior.as_ref() != Some(&thumb) {
-                                    *prior = None;
-                                }
-                            })
-                            .or_insert(Some(thumb));
-                    }
-                    Ok(())
-                }),
-            ],
-            ..Settings::default()
-        },
-        |_: &[u8]| {},
-    );
-    parser.write(html.as_bytes())?;
-    parser.end()?;
-    Ok(())
+/// Repeated links must agree on which thumbnail belongs to the full image.
+fn record_preview(evidence: &mut Evidence, page: PathBuf, original: &Path, thumb: &Path) {
+    evidence
+        .entry(page)
+        .or_default()
+        .entry(original.to_owned())
+        .and_modify(|prior| {
+            if prior.as_deref() != Some(thumb) {
+                *prior = None;
+            }
+        })
+        .or_insert_with(|| Some(thumb.to_owned()));
 }
 
 /// A single 1x candidate avoids requesting the missing file while leaving src
@@ -187,9 +173,10 @@ pub(super) async fn publish(
     cancel: &CancellationFlag,
 ) -> Result<usize> {
     let root = root.canonicalize()?;
-    let Some(available) = available(&root, state, images)? else {
+    let Some(gallery) = Gallery::available(&root, state, images)? else {
         return Ok(0);
     };
+    let mut navigation = navigation::Navigation::default();
     let mut evidence = Evidence::new();
     let mut pages = HashSet::new();
     let mut files = Vec::new();
@@ -198,19 +185,21 @@ pub(super) async fn publish(
         if cancel.is_cancelled() {
             return Ok(0);
         }
-        let Ok(html) = String::from_utf8(std::fs::read(&file)?) else {
+        let Ok(html) = String::from_utf8(tokio::fs::read(&file).await?) else {
             continue;
         };
         if !html.contains(museum::POLICY) {
             continue;
         }
-        if !available.is_empty() && html.to_ascii_lowercase().contains("thumb") {
-            collect_links(&root, &file, &html, &available, &mut evidence)?;
+        if html.to_ascii_lowercase().contains("thumb") {
+            navigation.collect(&root, &file, &html, &gallery, &mut evidence)?;
         }
         if html.contains(MARKER) {
             pages.insert(file);
         }
     }
+    let changes = navigation.changes(&gallery)?;
+    pages.extend(changes.keys().cloned());
     let mut total = 0;
     pages.extend(evidence.keys().cloned());
     for page in &pages {
@@ -220,13 +209,16 @@ pub(super) async fn publish(
         if !super::is_html_path(page) || !super::regular_file(&root, page.strip_prefix(&root)?)? {
             continue;
         }
-        let Ok(html) = String::from_utf8(std::fs::read(page)?) else {
+        let Ok(html) = String::from_utf8(tokio::fs::read(page).await?) else {
             continue;
         };
         if !html.contains(museum::POLICY) {
             continue;
         }
-        let (output, count) = render(&root, page, &html, &evidence)?;
+        let (mut output, count) = render(&root, page, &html, &evidence)?;
+        if let Some(links) = changes.get(page) {
+            output = navigation::render(&output, links)?;
+        }
         if html != output {
             write_bytes_atomic(page, output.as_bytes()).await?;
         }
@@ -248,10 +240,14 @@ mod tests {
         let album = root.join("index.html");
         let page = root.join("detail/index.html");
         let original = root.join("media/one.jpg");
-        let candidates = HashMap::from([
-            (root.join("media/thumbs/one.jpg"), original.clone()),
-            (root.join("media/thumbnails/one.jpg"), original.clone()),
-        ]);
+        let candidates = Gallery {
+            thumbnails: HashMap::from([
+                (root.join("media/thumbs/one.jpg"), original.clone()),
+                (root.join("media/thumbnails/one.jpg"), original.clone()),
+            ]),
+            ..Gallery::default()
+        };
+        let mut navigation = navigation::Navigation::default();
         let mut links = Evidence::new();
         let img = r#"<img src="../media/one.jpg" alt="Photo">"#;
         for source in [
@@ -260,14 +256,18 @@ mod tests {
             r#"<a href="detail/index.html"><img src="other/thumbs/one.jpg"></a>"#,
             r#"<a href="detail/index.html"><img src="https://example.org/media/thumbs/one.jpg"></a>"#,
         ] {
-            collect_links(root, &album, source, &candidates, &mut links).unwrap();
+            navigation
+                .collect(root, &album, source, &candidates, &mut links)
+                .unwrap();
             assert_eq!(
                 render(root, &page, img, &links).unwrap(),
                 (img.to_owned(), 0)
             );
         }
         let source = r#"<a href="detail/index.html"><img src="media/thumbs/one.jpg"></a>"#;
-        collect_links(root, &album, source, &candidates, &mut links).unwrap();
+        navigation
+            .collect(root, &album, source, &candidates, &mut links)
+            .unwrap();
         let responsive = r#"<img src="../media/one.jpg" srcset="photo.webp 2x">"#;
         assert_eq!(
             render(root, &page, responsive, &links).unwrap().0,
@@ -285,14 +285,15 @@ mod tests {
             render(root, &page, &preview, &Evidence::new()).unwrap().0,
             img
         );
-        collect_links(
-            root,
-            &album,
-            &source.replace("thumbs", "thumbnails"),
-            &candidates,
-            &mut links,
-        )
-        .unwrap();
+        navigation
+            .collect(
+                root,
+                &album,
+                &source.replace("thumbs", "thumbnails"),
+                &candidates,
+                &mut links,
+            )
+            .unwrap();
         assert_eq!(render(root, &page, img, &links).unwrap().0, img);
     }
 }

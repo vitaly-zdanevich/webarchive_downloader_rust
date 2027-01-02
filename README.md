@@ -204,6 +204,21 @@ and existing responsive images are skipped. The downloader adds a
 and retains the original `src`. Strict validation still reports the missing
 photo. A resumed public build removes the preview when it recovers the original.
 
+When the **detail page itself is missing**, the downloader checks whether the
+album name and photo filename in the page and thumbnail paths agree. For
+example, `trip/lake/index.html` and `media/trip/thumbs/lake.jpg` identify the
+same album and photo. Only a simple link around one image qualifies. Conflicting
+matches, links with captions or click handlers, and responsive images are skipped.
+
+- If the full-size photo survives, the thumbnail opens that file directly.
+  If the thumbnail is missing too, the browser uses the full-size photo in its place.
+- If only the thumbnail survives, it stays visible without a link. Its tooltip
+  explains that the original photograph is unavailable in this archive.
+
+The original local destination stays in `data-wayback-detail-href` for validation
+and recovery. The missing page still counts in strict validation. A resumed build
+restores its link when the page becomes available.
+
 Newly rewritten HTML includes a [Content Security Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CSP)
 that restricts automatic resource loads to local sources and blocks form submissions.
 External references can still appear in the validation report, including remote
@@ -212,8 +227,9 @@ and pages on the same origin share access to that origin. Publish on a dedicated
 origin and review the site before sharing it. The policy cannot make arbitrary
 archived code trustworthy.
 
-Use `--no-museum` to skip thumbnail previews and keep the original live behavior
-alongside local link rewriting. Use `--no-rewrite` to keep the captured response
+Use `--no-museum` to skip thumbnail previews and gallery link changes while
+keeping the original live behavior alongside local link rewriting.
+Use `--no-rewrite` to keep the captured response
 bytes. Use a fresh output directory when changing these choices. Skipped pages
 keep their previous presentation.
 

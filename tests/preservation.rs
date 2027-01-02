@@ -1124,3 +1124,108 @@ async fn gallery_shows_confirmed_jxl_thumbnail_until_the_photo_is_recovered() {
 	assert!(html.contains("photos/band.jpg.jxl"), "{html}");
 	assert!(!html.contains("srcset") && !html.contains("Full-size image unavailable"), "{html}");
 }
+
+/// Missing detail pages must remain visible to validation while visitors can
+/// open the best archived image. A later crawl must undo only our changes.
+#[tokio::test]
+async fn gallery_navigation_recovers_missing_pages_and_preserves_their_original_links() {
+	let server = MockServer::start().await;
+	let output = tempfile::tempdir().unwrap();
+	let stamp = "20150607000000";
+	let home = "http://example.com/";
+	let mut album = String::from("<html><head></head><body>");
+	let mut first = format!("{stamp} {home} text/html 200 - 100\n");
+	let mut later = String::new();
+	for photo in ["one", "two", "three"] {
+		let page = format!("{home}album/{photo}/");
+		let thumb = format!("http://cdn.example.com/media/album/thumbs/{photo}.jpg");
+		let image = format!("http://cdn.example.com/media/album/{photo}.jpg");
+		album.push_str(&format!(r#"<a href="{page}"><img src="{thumb}" width="150" title="Band &amp; friends"></a>"#));
+		later.push_str(&format!("{stamp} {page} text/html 200 - 100\n"));
+		mock_capture(&server, stamp, &page, 200, &format!("<html><body><img src='{image}'></body></html>")).await;
+		for (url, available) in [(&thumb, photo != "three"), (&image, photo != "one")] {
+			let records = if available { &mut first } else { &mut later };
+			records.push_str(&format!("{stamp} {url} image/jpeg 200 - 4777\n"));
+			Mock::given(path(format!("/web/{stamp}id_/{url}")))
+				.respond_with(ResponseTemplate::new(200).set_body_raw(include_bytes!("fixtures/pattern.jpg").to_vec(), "image/jpeg"))
+				.mount(&server).await;
+		}
+	}
+	album.push_str("</body></html>");
+	mock_capture(&server, stamp, home, 200, &album).await;
+	Mock::given(path("/cdx/search/cdx"))
+		.and(query_param("url", "example.com"))
+		.respond_with(ResponseTemplate::new(200).set_body_string(&first))
+		.up_to_n_times(2).mount(&server).await;
+	mock_cdx(&server, "example.com", "host", &format!("{first}{later}")).await;
+
+	let config = options(output.path(), None);
+	let report = crawl_example_host(&server, config.clone()).await;
+	let album_file = output.path().join("index.html");
+	let saved = std::fs::read_to_string(&album_file).unwrap();
+	assert_eq!(report.failed, 0);
+	assert_eq!(saved.matches("data-wayback-detail-href=").count(), 3, "{saved}");
+	assert!(saved.contains(r#"<a data-wayback-detail-href="album/one/index.html">"#), "{saved}");
+	assert_eq!(saved.matches("Original photograph unavailable in this archive.").count(), 1);
+	for photo in ["two", "three"] {
+		let image = format!("_hosts/cdn.example.com/media/album/{photo}.jpg.jxl");
+		assert!(saved.contains(&format!(r#"href="{image}""#)) && output.path().join(image).is_file());
+	}
+	assert!(saved.contains(r#"srcset="_hosts/cdn.example.com/media/album/three.jpg.jxl 1x""#), "{saved}");
+	let validation = webarchive_downloader_rust::link_validation::validate_local_links(output.path()).unwrap();
+	assert_eq!(validation.unique_missing_targets(), 4);
+	for photo in ["one", "two", "three"] {
+		let page = format!("album/{photo}/index.html");
+		assert!(validation.missing.iter().any(|link| link.href == page));
+		assert!(!output.path().join(page).exists());
+	}
+	assert_eq!(crawl_example_host(&server, config.clone()).await.downloaded, 0);
+	assert_eq!(std::fs::read_to_string(&album_file).unwrap(), saved);
+
+	let resumed = crawl_example_host(&server, config).await;
+	assert_eq!(resumed.unique_missing_targets, 0);
+	let restored = std::fs::read_to_string(&album_file).unwrap();
+	assert!(!restored.contains("data-wayback-") && !restored.contains("srcset="), "{restored}");
+	assert_eq!(restored.matches(r#"title="Band &amp; friends""#).count(), 3);
+	for photo in ["one", "two", "three"] {
+		assert!(restored.contains(&format!(r#"href="album/{photo}/index.html""#)), "{restored}");
+	}
+}
+
+/// Original-only albums have no saved thumbnails to trigger the preview pass.
+/// Check plain JPEG output, the public-view opt-out and the original link audit.
+#[tokio::test]
+async fn gallery_direct_link_only_in_public_view_when_no_thumbnail_survives() {
+	use webarchive_downloader_rust::downloader::{PreservationOptions, download_site_with_preservation};
+
+	let server = MockServer::start().await;
+	let stamp = "20150607000000";
+	let home = "http://example.com/";
+	let original = "http://example.com/trip/frame.jpg";
+	mock_cdx(&server, "example.com", "host", &format!(
+		"{stamp} {home} text/html 200 - 100\n{stamp} {original} image/jpeg 200 - 4777\n"
+	)).await;
+	mock_capture(&server, stamp, home, 200,
+		r#"<html><body><a href="trip/frame.html"><img width="120" src="trip/thumbs/frame.jpg"></a></body></html>"#
+	).await;
+	Mock::given(path(format!("/web/{stamp}id_/{original}")))
+		.respond_with(ResponseTemplate::new(200).set_body_raw(include_bytes!("fixtures/pattern.jpg").to_vec(), "image/jpeg"))
+		.mount(&server).await;
+
+	for no_museum in [false, true] {
+		let output = tempfile::tempdir().unwrap();
+		let report = download_site_with_preservation(
+			build_client("gallery-test", Duration::from_secs(5), Vec::new()).unwrap(),
+			SiteMapper::new("example.com").unwrap(),
+			CdxQuery::new("example.com".into(), MatchType::Host, SnapshotStrategy::Latest, Url::parse(&server.uri()).unwrap()),
+			options(output.path(), None),
+			PreservationOptions { no_museum, jpeg_xl: false, ..PreservationOptions::default() },
+		).await.unwrap();
+		assert_eq!(report.unique_missing_targets, 2);
+		let html = std::fs::read_to_string(output.path().join("index.html")).unwrap();
+		assert!(html.contains(r#"src="trip/thumbs/frame.jpg""#), "{html}");
+		assert_eq!(html.contains(r#" href="trip/frame.html""#), no_museum, "{html}");
+		assert_eq!(html.contains(r#" href="trip/frame.jpg""#), !no_museum, "{html}");
+		assert_eq!(html.contains("data-wayback-detail-href"), !no_museum, "{html}");
+	}
+}
